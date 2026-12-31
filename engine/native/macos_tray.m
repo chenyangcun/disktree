@@ -856,6 +856,10 @@ void dt_mac_tray_refresh_ui(void) {
     else dispatch_async(dispatch_get_main_queue(), blk);
 }
 
+int32_t dt_mac_tray_has_action(void) {
+    return __atomic_load_n(&g_pending_action, __ATOMIC_RELAXED) != 0 ? 1 : 0;
+}
+
 int32_t dt_mac_tray_poll_action(uint8_t *out_path, size_t out_cap, uint64_t *out_path_len, int32_t *out_range) {
     if (out_path_len) *out_path_len = 0;
     if (out_range) *out_range = 0;
@@ -930,6 +934,7 @@ void dt_mac_tray_set_chart(const int64_t *ts, size_t tn, const double *gb, size_
 void dt_mac_tray_clear_changes(void) {}
 void dt_mac_tray_add_change(const char *n, const char *s, const char *d, const char *p, int32_t g) { (void)n; (void)s; (void)d; (void)p; (void)g; }
 void dt_mac_tray_refresh_ui(void) {}
+int32_t dt_mac_tray_has_action(void) { return 0; }
 int32_t dt_mac_tray_poll_action(uint8_t *out_path, size_t out_cap, uint64_t *out_path_len, int32_t *out_range) {
     (void)out_path; (void)out_cap;
     if (out_path_len) *out_path_len = 0;

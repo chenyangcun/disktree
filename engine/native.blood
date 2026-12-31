@@ -74,15 +74,19 @@ pub shareable extern service MacFsSys {
         is_growth: i32,
     ) = "dt_mac_tray_add_change"
     fn tray_refresh_ui() = "dt_mac_tray_refresh_ui"
+    fn tray_has_action() -> i32 = "dt_mac_tray_has_action"
     fn tray_poll_action_raw(mut out_path: [u8], mut out_path_len: u64, mut out_range: i32) -> i32 = "dt_mac_tray_poll_action"
     fn hide_main_window() = "dt_mac_hide_main_window"
     fn show_main_window() = "dt_mac_show_main_window"
     fn local_hhmm_raw(unix_s: i64, mut out: [u8]) -> i32 = "dt_mac_local_hhmm"
     fn watch_start(home: std.ffi.CStr) -> i32 = "dt_mac_watch_start"
     fn watch_stop() = "dt_mac_watch_stop"
+    fn watch_has_dir() -> i32 = "dt_mac_watch_has_dir"
+    fn watch_has_trash() -> i32 = "dt_mac_watch_has_trash"
     fn watch_poll_dir_raw(mut out_path: [u8]) -> i32 = "dt_mac_watch_poll_dir"
     fn watch_poll_trashed_app_raw(mut out_path: [u8]) -> i32 = "dt_mac_watch_poll_trashed_app"
     fn move_item_safe(src: std.ffi.CStr, dst: std.ffi.CStr) -> i32 = "dt_mac_move_item_safe"
+    fn release_memory() = "dt_mac_release_memory"
 }
 
 pub fn default_worker_count_mac() -> u64 needs { MacFsSys } {
@@ -232,6 +236,7 @@ pub enum TrayAction {
 }
 
 pub fn tray_poll_action_mac() -> TrayAction needs { MacFsSys } {
+    if MacFsSys.tray_has_action() == 0i32 { return .None }
     let buf = Vec.filled<u8>(1024u64, 0u8)
     let plen: u64 = 0u64
     let rng: i32 = 0i32
@@ -277,6 +282,7 @@ pub fn watch_stop_mac() needs { MacFsSys } {
 }
 
 pub fn watch_poll_dir_mac() -> Option<str> needs { MacFsSys } {
+    if MacFsSys.watch_has_dir() == 0i32 { return .None }
     let buf = Vec.filled<u8>(1024u64, 0u8)
     let n = MacFsSys.watch_poll_dir_raw(mut buf.items.slice_mut(0u64, 1024u64))
     if n <= 0i32 { return .None }
@@ -285,6 +291,7 @@ pub fn watch_poll_dir_mac() -> Option<str> needs { MacFsSys } {
 }
 
 pub fn watch_poll_trashed_app_mac() -> Option<str> needs { MacFsSys } {
+    if MacFsSys.watch_has_trash() == 0i32 { return .None }
     let buf = Vec.filled<u8>(1024u64, 0u8)
     let n = MacFsSys.watch_poll_trashed_app_raw(mut buf.items.slice_mut(0u64, 1024u64))
     if n <= 0i32 { return .None }
@@ -298,6 +305,10 @@ pub fn move_item_safe_mac(src: str, dst: str) -> bool needs { MacFsSys } {
         let cd = try { std.ffi.CStr.from_str(dst)? } catch { std.Malformed { .. } => return false }
         MacFsSys.move_item_safe(cs, cd) == 0i32
     }
+}
+
+pub fn release_memory_mac() needs { MacFsSys } {
+    MacFsSys.release_memory()
 }
 
 pub fn read_u32_le(b: [u8], off: u64) -> u32 {

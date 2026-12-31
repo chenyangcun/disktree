@@ -127,6 +127,7 @@ void dt_mac_tray_add_change(
 );
 void dt_mac_tray_refresh_ui(void);
 int32_t dt_mac_tray_poll_action(uint8_t *out_path, size_t out_cap, uint64_t *out_path_len, int32_t *out_range);
+int32_t dt_mac_tray_has_action(void);
 void dt_mac_hide_main_window(void);
 void dt_mac_show_main_window(void);
 int32_t dt_mac_local_hhmm(int64_t unix_s, uint8_t *out, size_t cap);
@@ -136,6 +137,9 @@ int32_t dt_mac_watch_start(const char *home_path);
 void dt_mac_watch_stop(void);
 int32_t dt_mac_watch_poll_dir(uint8_t *out_path, size_t out_cap);
 int32_t dt_mac_watch_poll_trashed_app(uint8_t *out_path, size_t out_cap);
+int32_t dt_mac_watch_has_dir(void);
+int32_t dt_mac_watch_has_trash(void);
 int32_t dt_mac_move_item_safe(const char *src_path, const char *dst_path);
+void dt_mac_release_memory(void);
 
 #endif

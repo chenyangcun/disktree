@@ -1,6 +1,7 @@
 #include "macos_scan.h"
 
 #ifdef __APPLE__
+#include <malloc/malloc.h>
 
 #include <errno.h>
 #include <fcntl.h>
@@ -644,6 +645,10 @@ int32_t dt_mac_snap_abort(int32_t fd, const char *tmp_path) {
     return 0;
 }
 
+void dt_mac_release_memory(void) {
+    malloc_zone_pressure_relief(NULL, 0);
+}
+
 #else
 
 int32_t dt_mac_cpu_count(void) { return 4; }
@@ -692,5 +697,6 @@ int32_t dt_mac_snap_read_u32(int32_t fd, uint32_t *buf, size_t count) { (void)fd
 int32_t dt_mac_snap_read_u64(int32_t fd, uint64_t *buf, size_t count) { (void)fd; (void)buf; (void)count; return -1; }
 int32_t dt_mac_snap_commit(int32_t fd, const char *tmp_path, const char *final_path) { (void)fd; (void)tmp_path; (void)final_path; return -1; }
 int32_t dt_mac_snap_abort(int32_t fd, const char *tmp_path) { (void)fd; (void)tmp_path; return 0; }
+void dt_mac_release_memory(void) {}
 
 #endif

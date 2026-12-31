@@ -213,6 +213,14 @@ void dt_mac_watch_stop(void) {
     }
 }
 
+int32_t dt_mac_watch_has_dir(void) {
+    return __atomic_load_n(&g_dir_q.count, __ATOMIC_RELAXED) > 0 ? 1 : 0;
+}
+
+int32_t dt_mac_watch_has_trash(void) {
+    return __atomic_load_n(&g_trash_q.count, __ATOMIC_RELAXED) > 0 ? 1 : 0;
+}
+
 int32_t dt_mac_watch_poll_dir(uint8_t *out_path, size_t out_cap) {
     pthread_mutex_lock(&g_watch_mu);
     int32_t n = q_pop(&g_dir_q, out_path, out_cap);
@@ -253,6 +261,8 @@ int32_t dt_mac_move_item_safe(const char *src_path, const char *dst_path) {
 
 int32_t dt_mac_watch_start(const char *home_path) { (void)home_path; return 0; }
 void dt_mac_watch_stop(void) {}
+int32_t dt_mac_watch_has_dir(void) { return 0; }
+int32_t dt_mac_watch_has_trash(void) { return 0; }
 int32_t dt_mac_watch_poll_dir(uint8_t *out_path, size_t out_cap) { (void)out_path; (void)out_cap; return 0; }
 int32_t dt_mac_watch_poll_trashed_app(uint8_t *out_path, size_t out_cap) { (void)out_path; (void)out_cap; return 0; }
 int32_t dt_mac_move_item_safe(const char *src_path, const char *dst_path) { (void)src_path; (void)dst_path; return -1; }

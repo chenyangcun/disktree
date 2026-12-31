@@ -2099,6 +2099,10 @@ fn draw_agents_config_tab(
 }
 
 fn rerender_map(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: AppState) needs { ui.WindowHost, std.tasks.Tasks } {
+    if s.main_hidden {
+        s.map_dirty = true
+        return
+    }
     if s.tree is .Some(tree) {
         let (pt_w, pt_h) = compute_map_size(s)
         let sc = s.win_scale.to_f64()
@@ -2109,6 +2113,9 @@ fn rerender_map(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: AppState) needs {
                     s.map_image = win.replace_image(s.map_image, tm.rgba.view_of(), tm.width, tm.height)
                 }
             }
+            // Drop CPU RGBA buffer immediately after Metal texture upload (saves 10-30 MB).
+            tm.rgba = []
+            s.rings = empty_rings()
             s.map_pt_w = pt_w
             s.map_pt_h = pt_h
             s.treemap = tm
@@ -2119,12 +2126,23 @@ fn rerender_map(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: AppState) needs {
                     s.map_image = win.replace_image(s.map_image, rg.rgba.view_of(), rg.width, rg.height)
                 }
             }
+            rg.rgba = []
+            s.treemap = empty_treemap()
             s.map_pt_w = pt_w
             s.map_pt_h = pt_h
             s.rings = rg
         }
     }
     s.map_dirty = false
+}
+
+fn ensure_tree_loaded(mut state: AppState) needs { engine.MacFsSys } {
+    if state.tree.is_some() { return }
+    let snap_p = engine.snapshot_path_for_root(state.home, state.scan_root)
+    if move engine.load_snapshot(snap_p, state.scan_root) is .Some(snap) {
+        state.tree = .Some(snap.tree)
+        state.map_dirty = true
+    }
 }
 
 pub fn main() -> u8 {
@@ -2252,7 +2270,18 @@ pub fn main() -> u8 {
                     },
                 )
                 r.sh.on_close(.HideMainWindow)
-                r.sh.every("tick", std.time.millis(33i64), .Tick)
+                let is_busy = state.scanning
+                    || (state.agent_phase is .Thinking)
+                    || (state.agent_phase is .Trashing)
+                    || (state.agent_phase is .Deleting)
+                let tick_ms: i64 = if is_busy {
+                    100i64
+                } else if state.main_hidden {
+                    500i64
+                } else {
+                    250i64
+                }
+                r.sh.every("tick", std.time.millis(tick_ms), .Tick)
                 r.reconcile_windows()
                 if !opened {
                     if !r.is_open(ui.app.MAIN) {
@@ -2484,7 +2513,18 @@ pub fn main() -> u8 {
                                 }
                                 .HideMainWindow => {
                                     state.main_hidden = true
+                                    // Unload large in-memory Tree (~300 MB) and GPU map texture while resident in menu bar.
+                                    // Reloads instantaneously from snapshot.bin on Open DiskTree.
+                                    state.tree = .None
+                                    state.treemap = empty_treemap()
+                                    state.rings = empty_rings()
+                                    let tiny: Vec<u8> = [0u8, 0u8, 0u8, 0u8]
+                                    let _ = r.with_window(ui.app.MAIN) { mut win =>
+                                        state.map_image = win.replace_image(state.map_image, tiny.view_of(), 1u64, 1u64)
+                                    }
+                                    state.map_dirty = true
                                     engine.hide_main_window_mac()
+                                    engine.release_memory_mac()
                                 }
                                 .Tick => {
                                     let tick_now_s = std.sys.Clock.wall().ns / 1000000000i64
@@ -2542,7 +2582,10 @@ pub fn main() -> u8 {
                                     match engine.tray_poll_action_mac() {
                                         .OpenMain => {
                                             state.main_hidden = false
+                                            ensure_tree_loaded(mut state)
+                                            state.map_dirty = true
                                             engine.show_main_window_mac()
+                                            r.invalidate_all()
                                         }
                                         .ScanNow => {
                                             if !state.scanning {
@@ -2558,6 +2601,8 @@ pub fn main() -> u8 {
                                         }
                                         .OpenPath(target_p) => {
                                             state.main_hidden = false
+                                            ensure_tree_loaded(mut state)
+                                            state.map_dirty = true
                                             engine.show_main_window_mac()
                                             if state.tree is .Some(t) {
                                                 if t.find_node(target_p) is .Some(nid) {
@@ -2567,6 +2612,7 @@ pub fn main() -> u8 {
                                                     r.invalidate_all()
                                                 }
                                             }
+                                            r.invalidate_all()
                                         }
                                         .RangeChanged(rng) => {
                                             state.tray_range = rng
@@ -2574,26 +2620,33 @@ pub fn main() -> u8 {
                                         }
                                         .None => ()
                                     }
-                                    if r.window(ui.app.MAIN) is .Some(info) {
-                                        if info.w > 100.0 && info.h > 100.0 {
-                                            let sc = if info.scale > 0.5 { info.scale } else { state.win_scale }
-                                            if info.w != state.win_w || info.h != state.win_h || sc != state.win_scale {
-                                                state.win_w = info.w
-                                                state.win_h = info.h
-                                                state.win_scale = sc
-                                                state.map_dirty = true
-                                                r.invalidate_all()
+                                    if !state.main_hidden {
+                                        if r.window(ui.app.MAIN) is .Some(info) {
+                                            if info.w > 100.0 && info.h > 100.0 {
+                                                let sc = if info.scale > 0.5 { info.scale } else { state.win_scale }
+                                                if info.w != state.win_w || info.h != state.win_h || sc != state.win_scale {
+                                                    state.win_w = info.w
+                                                    state.win_h = info.h
+                                                    state.win_scale = sc
+                                                    state.map_dirty = true
+                                                    r.invalidate_all()
+                                                }
                                             }
                                         }
                                     }
                                     if state.scanning {
                                         let snap = scan_prog.with { p => p.snapshot() }
+                                        let prev_files = state.prog_files
+                                        let prev_tenth = (state.scan_elapsed_s * 10.0).to_u64()
                                         state.prog_files = snap.files
                                         state.prog_dirs = snap.dirs
                                         state.prog_bytes = snap.bytes
                                         state.prog_errors = snap.errors
                                         state.scan_elapsed_s = (std.perf.now_ns() - state.scan_started_ns).to_f64() / 1000000000.0
-                                        r.invalidate_all()
+                                        let cur_tenth = (state.scan_elapsed_s * 10.0).to_u64()
+                                        if !state.main_hidden && (snap.files != prev_files || cur_tenth != prev_tenth) {
+                                            r.invalidate_all()
+                                        }
                                     }
                                     let scan_changed = false
                                     while true {
@@ -2633,7 +2686,12 @@ pub fn main() -> u8 {
                                                             engine.record_history_sample(mut state.history, state.home, now_s, state.free_bytes, state.used_bytes)
                                                             state.last_sample_s = now_s
                                                             state.last_monitor_scan_s = now_s
-                                                            state.tree = .Some(tree)
+                                                            if state.main_hidden {
+                                                                state.tree = .None
+                                                                engine.release_memory_mac()
+                                                            } else {
+                                                                state.tree = .Some(tree)
+                                                            }
                                                             state.scanning = false
                                                             state.from_cache = false
                                                             state.cache_saved_s = 0i64

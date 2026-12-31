@@ -1,6 +1,6 @@
 Package {
     name: "agent"
-    version: "0.1.1"
+    version: "0.1.2"
     deps: [
         Dep { name: "engine", source: .Path { path: "../engine" }, allow_ffi: true }
         Dep { name: "toml", source: .Blood }
