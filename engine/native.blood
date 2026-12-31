@@ -55,6 +55,7 @@ pub shareable extern service MacFsSys {
     fn tray_install() -> i32 = "dt_mac_tray_install"
     fn tray_remove() = "dt_mac_tray_remove"
     fn tray_set_status(short_title: std.ffi.CStr, warn_level: i32) = "dt_mac_tray_set_status"
+    fn tray_set_lang(is_zh: i32) = "dt_mac_tray_set_lang"
     fn tray_set_header(
         header_text: std.ffi.CStr,
         delta_text: std.ffi.CStr,
@@ -188,6 +189,10 @@ pub fn tray_set_status_mac(short_title: str, warn_level: i32) needs { MacFsSys }
         let cs = try { std.ffi.CStr.from_str(short_title)? } catch { std.Malformed { .. } => return () }
         MacFsSys.tray_set_status(cs, warn_level)
     }
+}
+
+pub fn tray_set_lang_mac(is_zh: bool) needs { MacFsSys } {
+    MacFsSys.tray_set_lang(if is_zh { 1i32 } else { 0i32 })
 }
 
 pub fn tray_set_header_mac(

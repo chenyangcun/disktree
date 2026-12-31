@@ -33,6 +33,7 @@ typedef struct {
     char since_title[96];
     int32_t warn_level; // 0 = ok, 1 = amber, 2 = red
     int32_t range_idx;  // 0 = Day, 1 = Week, 2 = Month
+    int32_t is_zh;      // 1 = Simplified Chinese, 0 = English
     int64_t chart_ts[DT_MAX_CHART_POINTS];
     double chart_free_gb[DT_MAX_CHART_POINTS];
     size_t chart_count;
@@ -127,7 +128,7 @@ static NSColor *dt_accent_for_warn(int32_t warn) {
     };
 
     if (cnt == 0) {
-        NSString *msg = @"Collecting disk history…";
+        NSString *msg = g_state.is_zh ? @"正在采集磁盘历史…" : @"Collecting disk history…";
         NSSize sz = [msg sizeWithAttributes:axisAttrs];
         [msg drawAtPoint:NSMakePoint(plot.origin.x + (plot.size.width - sz.width) * 0.5,
                                      plot.origin.y + (plot.size.height - sz.height) * 0.5)
@@ -211,8 +212,12 @@ static NSColor *dt_accent_for_warn(int32_t warn) {
         struct tm slt;
         localtime_r(&st, &slt);
         NSString *hint = (g_state.range_idx == 0)
-            ? [NSString stringWithFormat:@"Started %02d:%02d", slt.tm_hour, slt.tm_min]
-            : [NSString stringWithFormat:@"Started %d/%d %02d:%02d", slt.tm_mon + 1, slt.tm_mday, slt.tm_hour, slt.tm_min];
+            ? (g_state.is_zh
+                ? [NSString stringWithFormat:@"开始记录 %02d:%02d", slt.tm_hour, slt.tm_min]
+                : [NSString stringWithFormat:@"Started %02d:%02d", slt.tm_hour, slt.tm_min])
+            : (g_state.is_zh
+                ? [NSString stringWithFormat:@"开始记录 %d/%d %02d:%02d", slt.tm_mon + 1, slt.tm_mday, slt.tm_hour, slt.tm_min]
+                : [NSString stringWithFormat:@"Started %d/%d %02d:%02d", slt.tm_mon + 1, slt.tm_mday, slt.tm_hour, slt.tm_min]);
         NSDictionary *hintAttrs = @{
             NSFontAttributeName: [NSFont systemFontOfSize:10.0 weight:NSFontWeightRegular],
             NSForegroundColorAttributeName: [NSColor colorWithSRGBRed:0.55 green:0.55 blue:0.62 alpha:0.75],
@@ -353,12 +358,25 @@ static NSButton *dt_make_footer_button(NSString *title, BOOL primary, id target,
 @property (nonatomic, strong) NSTextField *paceLabel;
 @property (nonatomic, strong) NSTextField *sinceLabel;
 @property (nonatomic, strong) NSArray<NSButton *> *rangeButtons;
+@property (nonatomic, strong) NSButton *openBtn;
+@property (nonatomic, strong) NSButton *scanBtn;
+@property (nonatomic, strong) NSButton *quitBtn;
 @property (nonatomic, strong) DTChartView *chartView;
 @property (nonatomic, strong) NSStackView *changesStack;
 - (void)reloadData;
 @end
 
 @implementation DTTrayController
+- (void)updateLocalizedChrome {
+    NSArray<NSString *> *lbls = g_state.is_zh ? @[@"日", @"周", @"月"] : @[@"Day", @"Week", @"Month"];
+    for (NSUInteger i = 0; i < _rangeButtons.count && i < lbls.count; i++) {
+        _rangeButtons[i].title = lbls[i];
+    }
+    _openBtn.title = g_state.is_zh ? @"打开 DiskTree" : @"Open DiskTree";
+    _scanBtn.title = g_state.is_zh ? @"立即扫描" : @"Scan Now";
+    _quitBtn.title = g_state.is_zh ? @"退出" : @"Quit";
+}
+
 - (void)updateRangeButtons {
     for (NSButton *b in _rangeButtons) {
         BOOL active = (b.tag == g_state.range_idx);
@@ -465,9 +483,12 @@ static NSButton *dt_make_footer_button(NSString *title, BOOL primary, id target,
     fsep.layer.backgroundColor = [[NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.09] CGColor];
     fsep.translatesAutoresizingMaskIntoConstraints = NO;
 
-    NSButton *openBtn = dt_make_footer_button(@"Open DiskTree", YES, g_target, @selector(onOpenMain:));
-    NSButton *scanBtn = dt_make_footer_button(@"Scan Now", NO, g_target, @selector(onScanNow:));
-    NSButton *quitBtn = dt_make_footer_button(@"Quit", NO, g_target, @selector(onQuit:));
+    _openBtn = dt_make_footer_button(g_state.is_zh ? @"打开 DiskTree" : @"Open DiskTree", YES, g_target, @selector(onOpenMain:));
+    _scanBtn = dt_make_footer_button(g_state.is_zh ? @"立即扫描" : @"Scan Now", NO, g_target, @selector(onScanNow:));
+    _quitBtn = dt_make_footer_button(g_state.is_zh ? @"退出" : @"Quit", NO, g_target, @selector(onQuit:));
+    NSButton *openBtn = _openBtn;
+    NSButton *scanBtn = _scanBtn;
+    NSButton *quitBtn = _quitBtn;
 
     [root addSubview:_headerLabel];
     [root addSubview:segWrap];
@@ -552,6 +573,7 @@ static NSButton *dt_make_footer_button(NSString *title, BOOL primary, id target,
             ? [NSColor colorWithSRGBRed:1.0 green:0.84 blue:0.25 alpha:1.0]
             : [NSColor colorWithSRGBRed:0.65 green:0.65 blue:0.71 alpha:1.0]);
     _sinceLabel.stringValue = [NSString stringWithUTF8String:g_state.since_title];
+    [self updateLocalizedChrome];
     [self updateRangeButtons];
     [_chartView setNeedsDisplay:YES];
 
@@ -564,7 +586,10 @@ static NSButton *dt_make_footer_button(NSString *title, BOOL primary, id target,
     if (showCount > DT_MAX_CHANGES) showCount = DT_MAX_CHANGES;
 
     if (showCount == 0) {
-        NSTextField *empty = [NSTextField labelWithString:@"No large folder changes yet — click Scan Now to check."];
+        NSString *emptyTxt = g_state.is_zh
+            ? @"暂无显著目录变化，点击“立即扫描”检测。"
+            : @"No large folder changes yet — click Scan Now to check.";
+        NSTextField *empty = [NSTextField labelWithString:emptyTxt];
         empty.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightRegular];
         empty.textColor = [NSColor colorWithSRGBRed:0.55 green:0.55 blue:0.62 alpha:1.0];
         [_changesStack addArrangedSubview:empty];
@@ -758,6 +783,10 @@ void dt_mac_tray_set_status(const char *short_title, int32_t warn_level) {
     g_state.warn_level = warn_level;
 }
 
+void dt_mac_tray_set_lang(int32_t is_zh) {
+    g_state.is_zh = is_zh ? 1 : 0;
+}
+
 void dt_mac_tray_set_header(
     const char *header_text,
     const char *delta_text,
@@ -895,6 +924,7 @@ int32_t dt_mac_local_hhmm(int64_t unix_s, uint8_t *out, size_t cap) {
 int32_t dt_mac_tray_install(void) { return 0; }
 void dt_mac_tray_remove(void) {}
 void dt_mac_tray_set_status(const char *short_title, int32_t warn_level) { (void)short_title; (void)warn_level; }
+void dt_mac_tray_set_lang(int32_t is_zh) { (void)is_zh; }
 void dt_mac_tray_set_header(const char *h, const char *d, const char *p, const char *s, int32_t w, int32_t r) { (void)h; (void)d; (void)p; (void)s; (void)w; (void)r; }
 void dt_mac_tray_set_chart(const int64_t *ts, size_t tn, const double *gb, size_t gn, double tot, int32_t r) { (void)ts; (void)tn; (void)gb; (void)gn; (void)tot; (void)r; }
 void dt_mac_tray_clear_changes(void) {}

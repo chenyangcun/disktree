@@ -25,7 +25,11 @@ blood build disktree.main -o "$BUILD_DIR/disktree-bin"
 echo "==> Generating AppIcon.icns"
 rm -rf "$ICONSET" "$ICON_PNG"
 mkdir -p "$ICONSET"
-python3 scripts/gen_icon.py "$ICON_PNG"
+if [[ -f "assets/AppIcon-1024.png" ]]; then
+    cp "assets/AppIcon-1024.png" "$ICON_PNG"
+else
+    python3 scripts/gen_icon.py "$ICON_PNG"
+fi
 for sz in 16 32 128 256 512; do
     sips -z "$sz" "$sz" "$ICON_PNG" --out "$ICONSET/icon_${sz}x${sz}.png" >/dev/null
     dbl=$((sz * 2))

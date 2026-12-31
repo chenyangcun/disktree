@@ -100,6 +100,7 @@ int32_t dt_mac_snap_abort(int32_t fd, const char *tmp_path);
 int32_t dt_mac_tray_install(void);
 void dt_mac_tray_remove(void);
 void dt_mac_tray_set_status(const char *short_title, int32_t warn_level);
+void dt_mac_tray_set_lang(int32_t is_zh);
 void dt_mac_tray_set_header(
     const char *header_text,
     const char *delta_text,

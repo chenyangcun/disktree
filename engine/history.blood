@@ -179,12 +179,41 @@ pub fn format_hhmm(unix_s: i64) -> str {
     "$hs:$ms"
 }
 
+fn lang_path(home: str) -> str {
+    "$home/Library/Application Support/disktree/lang.txt"
+}
+
+/// Load persisted UI language preference (defaults to true = Simplified Chinese).
+pub fn load_lang_is_zh(home: str) -> bool needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(lang_path(home))? } catch { _ => return true }
+    let t = text.trim()
+    if t == "en" { false } else { true }
+}
+
+pub fn save_lang_is_zh(home: str, is_zh: bool) needs { std.sys.Fs } {
+    let dir = "$home/Library/Application Support/disktree"
+    let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => return () }
+    let v = if is_zh { "zh\n" } else { "en\n" }
+    let _ = try { std.sys.write_text(lang_path(home), v)? } catch { _ => () }
+}
+
 pub fn summarize_history(
     samples: [HistorySample],
     range_idx: i32,
     now_s: i64,
     free_now: u64,
     used_now: u64,
+) -> HistorySummary {
+    summarize_history_lang(samples, range_idx, now_s, free_now, used_now, false)
+}
+
+pub fn summarize_history_lang(
+    samples: [HistorySample],
+    range_idx: i32,
+    now_s: i64,
+    free_now: u64,
+    used_now: u64,
+    is_zh: bool,
 ) -> HistorySummary {
     let total = free_now + used_now
     let total_gb = total.to_f64() / 1000000000.0
@@ -204,9 +233,9 @@ pub fn summarize_history(
         _ => 86400i64
     }
     let window_lbl = match range_idx {
-        1i32 => "7 d"
-        2i32 => "30 d"
-        _ => "24 h"
+        1i32 => if is_zh { "7 天" } else { "7 d" }
+        2i32 => if is_zh { "30 天" } else { "30 d" }
+        _ => if is_zh { "24 小时" } else { "24 h" }
     }
     let cutoff = now_s - window_s
     let ts: Vec<i64> = []
@@ -235,37 +264,42 @@ pub fn summarize_history(
     // Positive delta means MORE space used (less free).
     let delta_used: i64 = first_free.to_i64() - free_now.to_i64()
     let delta_text = if !have_first || ts.len() <= 1u64 {
-        "Monitoring started · ${format_bytes(free_now)} available"
+        if is_zh { "已开始监控 · 当前可用 ${format_bytes(free_now)}" } else { "Monitoring started · ${format_bytes(free_now)} available" }
     } else if delta_used > 1000000i64 {
-        "+${format_bytes(delta_used.to_u64())} in $window_lbl"
+        if is_zh { "近 $window_lbl 增加 ${format_bytes(delta_used.to_u64())}" } else { "+${format_bytes(delta_used.to_u64())} in $window_lbl" }
     } else if delta_used < -1000000i64 {
-        "${format_bytes((0i64 - delta_used).to_u64())} freed in $window_lbl"
+        if is_zh { "近 $window_lbl 释放 ${format_bytes((0i64 - delta_used).to_u64())}" } else { "${format_bytes((0i64 - delta_used).to_u64())} freed in $window_lbl" }
     } else {
-        "Stable in $window_lbl"
+        if is_zh { "近 $window_lbl 保持稳定" } else { "Stable in $window_lbl" }
     }
 
-    let pace_text = "Watching disk usage periodically"
+    let pace_text = if is_zh { "定期监测磁盘变化" } else { "Watching disk usage periodically" }
     if have_first && now_s > first_ts + 300i64 && delta_used > 50000000i64 {
         let elapsed_days = (now_s - first_ts).to_f64() / 86400.0
         let per_day = delta_used.to_f64() / elapsed_days
         if per_day > 100000000.0 {
             let days = free_now.to_f64() / per_day
             if days < 1.0 {
-                pace_text = "Full in less than 1 day at this pace"
+                pace_text = if is_zh { "按当前速度预计不足 1 天写满" } else { "Full in less than 1 day at this pace" }
             } else if days <= 90.0 {
                 let d_int = (days + 0.5).to_u64()
-                pace_text = "Full in about $d_int days at this pace"
+                pace_text = if is_zh { "按当前速度约 $d_int 天后写满" } else { "Full in about $d_int days at this pace" }
             } else {
-                pace_text = "Plenty of free space at this pace"
+                pace_text = if is_zh { "按当前速度可用空间充裕" } else { "Plenty of free space at this pace" }
             }
         }
     } else if delta_used < -50000000i64 {
-        pace_text = "Free space is increasing"
+        pace_text = if is_zh { "可用空间正在增加" } else { "Free space is increasing" }
     }
 
+    let header_text = if is_zh {
+        "可用 ${format_bytes(free_now)} / 共 ${format_bytes(total)}"
+    } else {
+        "${format_bytes(free_now)} free of ${format_bytes(total)}"
+    }
     HistorySummary {
         short_title: format_short_gb(free_now)
-        header_text: "${format_bytes(free_now)} free of ${format_bytes(total)}"
+        header_text
         delta_text
         pace_text
         warn_level: warn
@@ -301,7 +335,7 @@ fn collect_notable_dirs(t: Tree, dir: u64, depth: u32, mut out: Vec<DirSnapshotI
     }
 }
 
-fn describe_folder_change(t: Tree, nid: u64) -> str {
+fn describe_folder_change_lang(t: Tree, nid: u64, is_zh: bool) -> str {
     let ks = t.kid_start(nid)
     let ke = t.kid_end(nid)
     for k in ks..ke {
@@ -309,23 +343,31 @@ fn describe_folder_change(t: Tree, nid: u64) -> str {
         if t.is_deleted(cid) || !t.is_dir(cid) { continue }
         let nm = t.name(cid)
         if nm == "node_modules" || nm == "Pods" || nm == ".venv" {
-            return "Mostly packages in $nm"
+            return if is_zh { "主要是 $nm 依赖包" } else { "Mostly packages in $nm" }
         }
         if nm == "target" || nm == "dist" || nm == ".build" || nm == ".next" || nm == "DerivedData" {
-            return "Mostly build files in $nm"
+            return if is_zh { "主要是 $nm 构建产物" } else { "Mostly build files in $nm" }
         }
         if nm == ".cache" || nm == "Caches" || nm == ".npm" || nm == ".gradle" || nm == ".m2" {
-            return "Mostly caches in $nm"
+            return if is_zh { "主要是 $nm 缓存文件" } else { "Mostly caches in $nm" }
         }
     }
     let p = parent_dir(t.path(nid))
     let pl = last_component(p)
-    if pl.is_empty() { "Changed folder" } else { "Changed in $pl" }
+    if pl.is_empty() {
+        if is_zh { "目录发生变动" } else { "Changed folder" }
+    } else {
+        if is_zh { "位于 $pl 变动" } else { "Changed in $pl" }
+    }
 }
 
 /// Compare `tree` against the saved directory baseline, return `(baseline_ts_s, top_changes)`,
 /// and refresh the baseline file when older than 5 minutes (or missing).
 pub fn diff_and_update_baseline(home: str, tree: Tree, now_s: i64) -> (i64, Vec<ChangedFolder>) needs { std.sys.Fs } {
+    diff_and_update_baseline_lang(home, tree, now_s, false)
+}
+
+pub fn diff_and_update_baseline_lang(home: str, tree: Tree, now_s: i64, is_zh: bool) -> (i64, Vec<ChangedFolder>) needs { std.sys.Fs } {
     let bp = baseline_path(home)
     let prev_ts: i64 = 0i64
     let prev_paths: Vec<str> = []
@@ -368,8 +410,8 @@ pub fn diff_and_update_baseline(home: str, tree: Tree, now_s: i64) -> (i64, Vec<
             if delta >= 1000000i64 {
                 let nm = last_component(it.path)
                 let sub = match tree.find_node(it.path) {
-                    .Some(nid) => describe_folder_change(tree, nid)
-                    .None => "Grew on disk"
+                    .Some(nid) => describe_folder_change_lang(tree, nid, is_zh)
+                    .None => if is_zh { "磁盘占用增加" } else { "Grew on disk" }
                 }
                 changes.push(ChangedFolder { name: nm, path: it.path.clone(), subtitle: sub, delta_bytes: delta })
             }
@@ -454,12 +496,23 @@ pub fn build_storage_report(
     free_now: u64,
     used_now: u64,
 ) -> StorageReport {
+    build_storage_report_lang(samples, period, now_s, free_now, used_now, false)
+}
+
+pub fn build_storage_report_lang(
+    samples: [HistorySample],
+    period: ReportPeriod,
+    now_s: i64,
+    free_now: u64,
+    used_now: u64,
+    is_zh: bool,
+) -> StorageReport {
     let range_idx: i32 = match period {
         .Day => 0i32
         .Week => 1i32
         .Month => 2i32
     }
-    let summary = summarize_history(samples, range_idx, now_s, free_now, used_now)
+    let summary = summarize_history_lang(samples, range_idx, now_s, free_now, used_now, is_zh)
     let cutoff = now_s - HISTORY_RETENTION_DAYS * 86400i64
     let win_s: i64 = match period {
         .Day => 86400i64
@@ -570,14 +623,14 @@ pub fn build_storage_report(
 
     let delta_win: i64 = if have_win { win_first_free.to_i64() - free_now.to_i64() } else { 0i64 }
     let title = match period {
-        .Day => "日报 · Daily"
-        .Week => "周报 · Weekly"
-        .Month => "月报 · Monthly"
+        .Day => if is_zh { "日报" } else { "Daily Report" }
+        .Week => if is_zh { "周报" } else { "Weekly Report" }
+        .Month => if is_zh { "月报" } else { "Monthly Report" }
     }
     let period_lbl = match period {
-        .Day => "Last 24 hours"
-        .Week => "Last 7 days"
-        .Month => "Last 30 days"
+        .Day => if is_zh { "近 24 小时" } else { "Last 24 hours" }
+        .Week => if is_zh { "近 7 天" } else { "Last 7 days" }
+        .Month => if is_zh { "近 30 天" } else { "Last 30 days" }
     }
     StorageReport {
         title

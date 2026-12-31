@@ -82,6 +82,7 @@ pub enum Msg {
     ToggleFree
     ToggleList
     ToggleInspector
+    ToggleLang
     SetRightTab(RightTab)
     SetReportPeriod(engine.ReportPeriod)
     RefreshReport
@@ -193,8 +194,41 @@ pub struct AppState {
     pub sentinel_items: Vec<engine.OrphanItem>
     pub last_watch_path: str
     pub last_watch_s: i64
+    pub is_zh: bool
     pub main_hidden: bool
     pub want_quit: bool
+}
+
+fn tr(is_zh: bool, zh: str, en: str) -> str {
+    if is_zh { zh.clone() } else { en.clone() }
+}
+
+fn kind_desc(k: engine.CleanupKind, is_zh: bool) -> str {
+    if is_zh {
+        k.description()
+    } else {
+        match k {
+            .NodeModules => "npm/pnpm/yarn packages, reinstallable"
+            .PythonEnvironment => "Python virtual environment, reinstallable"
+            .RustBuild => "Rust target build output"
+            .NextBuild => "Next.js build output"
+            .SwiftBuild => "SwiftPM .build output"
+            .FrontendBuildCache => "Frontend bundler/framework cache"
+            .PythonCache => "Python bytecode/tool cache"
+            .XcodeDerivedData => "Xcode DerivedData build cache"
+            .XcodeArchives => "Xcode Archives, simulators & disk images"
+            .DeviceSupport => "Device symbols, re-downloaded when needed"
+            .AppCaches => "App caches, rebuilt automatically"
+            .ToolCaches => "Tool caches, rebuilt or re-downloaded"
+            .EditorCache => "VS Code / Cursor cache (keeps User settings)"
+            .PackageStore => "Package manager store/cache, re-downloadable"
+            .MavenRepo => "Maven local repository (~/.m2/repository)"
+            .BunCache => "Bun package cache, re-downloaded"
+            .CargoCache => "Cargo downloaded crate cache"
+            .Cocoapods => "CocoaPods installed pods"
+            .CustomRule => "Matched user custom cleanup rule"
+        }
+    }
 }
 
 fn compute_map_size(s: AppState) -> (f64, f64) {
@@ -277,17 +311,20 @@ fn new_app_state(home: str, initial_root: str, move cfg: agent.AppConfig) -> App
         sentinel_items: []
         last_watch_path: ""
         last_watch_s: 0i64
+        is_zh: true
         main_hidden: false
         want_quit: false
     }
 }
 
 fn push_tray_update(s: AppState, now_s: i64) needs { engine.MacFsSys } {
-    let sum = engine.summarize_history(s.history.view_of(), s.tray_range, now_s, s.free_bytes, s.used_bytes)
+    engine.tray_set_lang_mac(s.is_zh)
+    let sum = engine.summarize_history_lang(s.history.view_of(), s.tray_range, now_s, s.free_bytes, s.used_bytes, s.is_zh)
     let since_title = if s.tray_since_s > 0i64 {
-        "Changed most since ${engine.format_hhmm_local_mac(s.tray_since_s)}"
+        let hh = engine.format_hhmm_local_mac(s.tray_since_s)
+        if s.is_zh { "自 $hh 以来变化最大" } else { "Changed most since $hh" }
     } else {
-        "Changed most recently"
+        tr(s.is_zh, "最近变化最大", "Changed most recently")
     }
     engine.tray_set_status_mac(sum.short_title, sum.warn_level)
     engine.tray_set_header_mac(sum.header_text, sum.delta_text, sum.pace_text, since_title, sum.warn_level, s.tray_range)
@@ -770,18 +807,19 @@ fn draw_app(s: AppState, mut v: ui.View<Msg>) {
             if s.scanning && s.tree.is_some() {
                 let secs = (s.scan_elapsed_s * 10.0).to_u64()
                 v.row("rf_pill", ui.Box { style: bg_refresh_pill, w: .Hug, h: .Hug, align: .Center }) { mut v =>
-                    v.label_styled("↻ Refreshing… ${secs / 10u64}.${secs % 10u64}s", tx_refresh)
+                    let rlbl = if s.is_zh { "↻ 刷新中… ${secs / 10u64}.${secs % 10u64}s" } else { "↻ Refreshing… ${secs / 10u64}.${secs % 10u64}s" }
+                    v.label_styled(rlbl, tx_refresh)
                 }
             } else if s.from_cache && !s.scanning {
-                v.button_styled("btn_cached", "Cached · Refresh", tb_btn_cache, .Rescan)
+                v.button_styled("btn_cached", tr(s.is_zh, "已缓存 · 刷新", "Cached · Refresh"), tb_btn_cache, .Rescan)
             }
-            v.button_styled("btn_disk", "Disk", tb_btn, .ScanDisk)
-            v.button_styled("btn_home", "Home", tb_btn, .ScanHome)
-            v.button_styled("btn_choose", "Folder…", tb_btn, .ScanChoose)
+            v.button_styled("btn_disk", tr(s.is_zh, "全盘", "Disk"), tb_btn, .ScanDisk)
+            v.button_styled("btn_home", tr(s.is_zh, "主目录", "Home"), tb_btn, .ScanHome)
+            v.button_styled("btn_choose", tr(s.is_zh, "文件夹…", "Folder…"), tb_btn, .ScanChoose)
             if s.scanning {
-                v.button_styled("btn_cancel", "Stop", btn_danger, .CancelScan)
+                v.button_styled("btn_cancel", tr(s.is_zh, "停止", "Stop"), btn_danger, .CancelScan)
             } else {
-                v.button_styled("btn_rescan", "Rescan", tb_btn, .Rescan)
+                v.button_styled("btn_rescan", tr(s.is_zh, "重扫", "Rescan"), tb_btn, .Rescan)
             }
 
             v.row("tb_sep1", ui.Box { style: tb_sep, w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 18.0 } }) { mut _v => () }
@@ -790,16 +828,17 @@ fn draw_app(s: AppState, mut v: ui.View<Msg>) {
             v.row("seg_map", ui.Box { style: bg_seg_wrap, w: .Hug, h: .Hug, gap: 2.0, align: .Center }) { mut v =>
                 let st_tm = if s.map_style is .Treemap { seg_on } else { seg_off }
                 let st_rg = if s.map_style is .Rings { seg_on } else { seg_off }
-                v.button_styled("btn_tm", "Treemap", st_tm, .SetStyle(.Treemap))
-                v.button_styled("btn_rg", "Rings", st_rg, .SetStyle(.Rings))
+                v.button_styled("btn_tm", tr(s.is_zh, "矩形树", "Treemap"), st_tm, .SetStyle(.Treemap))
+                v.button_styled("btn_rg", tr(s.is_zh, "圆环", "Rings"), st_rg, .SetStyle(.Rings))
             }
 
             v.row("tb_sep2", ui.Box { style: tb_sep, w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 18.0 } }) { mut _v => () }
 
-            // Panel toggles
-            v.button_styled("btn_free", "Free", if s.show_free { tb_btn_on } else { tb_btn }, .ToggleFree)
-            v.button_styled("btn_list", "List", if s.show_list { tb_btn_on } else { tb_btn }, .ToggleList)
-            v.button_styled("btn_insp", "Clean Up", if s.show_inspector { tb_btn_on } else { tb_btn }, .ToggleInspector)
+            // Panel toggles & instant 中 / EN switcher
+            v.button_styled("btn_free", tr(s.is_zh, "可用", "Free"), if s.show_free { tb_btn_on } else { tb_btn }, .ToggleFree)
+            v.button_styled("btn_list", tr(s.is_zh, "列表", "List"), if s.show_list { tb_btn_on } else { tb_btn }, .ToggleList)
+            v.button_styled("btn_insp", tr(s.is_zh, "清理", "Clean Up"), if s.show_inspector { tb_btn_on } else { tb_btn }, .ToggleInspector)
+            v.button_styled("btn_lang", if s.is_zh { "EN" } else { "中文" }, tb_btn, .ToggleLang)
         }
         v.on_input { move ev =>
             match ev.kind {
@@ -816,10 +855,10 @@ fn draw_app(s: AppState, mut v: ui.View<Msg>) {
             if s.show_list {
                 v.col("list_panel", ui.Box { style: bg_list, w: .Fixed { pt: LIST_W }, h: .Fill, gap: 0.0 }) { mut v =>
                     v.row("list_hdr", ui.Box { style: bg_list_hdr, w: .Fill, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
-                        v.label_styled("Name", tx_hdr)
+                        v.label_styled(tr(s.is_zh, "名称", "Name"), tx_hdr)
                         v.row("lh_sp", ui.Box { w: .Fill, h: .Hug }) { mut _v => () }
                         v.col("lh_sz", ui.Box { w: .Fixed { pt: 74.0 }, h: .Hug, align: .End }) { mut v =>
-                            v.label_styled("Size", tx_hdr)
+                            v.label_styled(tr(s.is_zh, "大小", "Size"), tx_hdr)
                         }
                         v.col("lh_pc", ui.Box { w: .Fixed { pt: 38.0 }, h: .Hug, align: .End }) { mut v =>
                             v.label_styled("%", tx_hdr)
@@ -876,7 +915,7 @@ fn draw_app(s: AppState, mut v: ui.View<Msg>) {
                                 }
                             } else if s.scanning {
                                 v.col("li_scan_box", ui.Box { pad: ui.Insets.all(14.0) }) { mut v =>
-                                    v.label_styled("Scanning disk…", tx_dim)
+                                    v.label_styled(tr(s.is_zh, "正在扫描磁盘…", "Scanning disk…"), tx_dim)
                                 }
                             }
                         }
@@ -916,7 +955,7 @@ fn draw_app(s: AppState, mut v: ui.View<Msg>) {
                         }
                     }
                 } else {
-                    v.label_styled("Pick a folder to scan", tx_dim)
+                    v.label_styled(tr(s.is_zh, "请选择要扫描的文件夹", "Pick a folder to scan"), tx_dim)
                 }
             }
 
@@ -926,10 +965,10 @@ fn draw_app(s: AppState, mut v: ui.View<Msg>) {
                     // Balanced full-width segmented tab bar
                     v.row("insp_tab_pad", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(12.0, 9.0) }) { mut v =>
                         v.row("insp_tabs", ui.Box { style: bg_seg_wrap, w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-                            v.button_box("tab_cu", "Clean Up", .Fill, .Fixed { pt: 30.0 }, if s.right_tab is .Cleanup { seg_on } else { seg_off }, .SetRightTab(.Cleanup))
-                            v.button_box("tab_ai", "AI Plan", .Fill, .Fixed { pt: 30.0 }, if s.right_tab is .AgentRun { seg_on } else { seg_off }, .SetRightTab(.AgentRun))
-                            v.button_box("tab_rp", "Reports", .Fill, .Fixed { pt: 30.0 }, if s.right_tab is .Reports { seg_on } else { seg_off }, .SetRightTab(.Reports))
-                            v.button_box("tab_cfg", "Agents", .Fill, .Fixed { pt: 30.0 }, if s.right_tab is .AgentsConfig { seg_on } else { seg_off }, .SetRightTab(.AgentsConfig))
+                            v.button_box("tab_cu", tr(s.is_zh, "清理", "Clean Up"), .Fill, .Fixed { pt: 30.0 }, if s.right_tab is .Cleanup { seg_on } else { seg_off }, .SetRightTab(.Cleanup))
+                            v.button_box("tab_ai", tr(s.is_zh, "计划", "AI Plan"), .Fill, .Fixed { pt: 30.0 }, if s.right_tab is .AgentRun { seg_on } else { seg_off }, .SetRightTab(.AgentRun))
+                            v.button_box("tab_rp", tr(s.is_zh, "报告", "Reports"), .Fill, .Fixed { pt: 30.0 }, if s.right_tab is .Reports { seg_on } else { seg_off }, .SetRightTab(.Reports))
+                            v.button_box("tab_cfg", tr(s.is_zh, "代理", "Agents"), .Fill, .Fixed { pt: 30.0 }, if s.right_tab is .AgentsConfig { seg_on } else { seg_off }, .SetRightTab(.AgentsConfig))
                         }
                     }
                     match s.right_tab {
@@ -953,28 +992,34 @@ fn draw_app(s: AppState, mut v: ui.View<Msg>) {
                     v.label_styled("${engine.format_bytes(tree.alloc[hn])} · ${pct / 10u64}.${pct % 10u64}%", tx_num)
                 } else if s.selection is .Some(sn) {
                     v.label_styled(trunc_head(tree.display_path(sn), 88u64), tx_status)
-                    v.button_styled("btn_reveal", "Reveal", seg_off, .RevealSelected)
+                    v.button_styled("btn_reveal", tr(s.is_zh, "在访达中显示", "Reveal"), seg_off, .RevealSelected)
                     v.row("st_sp2", ui.Box { w: .Fill, h: .Hug }) { mut _v => () }
                     let root_sz = std.num.max(tree.alloc[s.view_root], 1u64)
                     let pct = (tree.alloc[sn].to_f64() * 1000.0 / root_sz.to_f64()).to_u64()
                     v.label_styled("${engine.format_bytes(tree.alloc[sn])} · ${pct / 10u64}.${pct % 10u64}%", tx_num)
                 } else {
-                    v.label_styled("${engine.format_count(tree.n_files[s.view_root].to_u64())} files · ${engine.format_bytes(tree.alloc[s.view_root])}", tx_status)
+                    let fc = engine.format_count(tree.n_files[s.view_root].to_u64())
+                    let sz = engine.format_bytes(tree.alloc[s.view_root])
+                    let st_lbl = if s.is_zh { "$fc 个文件 · $sz" } else { "$fc files · $sz" }
+                    v.label_styled(st_lbl, tx_status)
                     v.row("st_sp3", ui.Box { w: .Fill, h: .Hug }) { mut _v => () }
                     if tree.errors > 0u64 {
-                        v.label_styled("${tree.errors} unreadable", tx_dim)
+                        v.label_styled(if s.is_zh { "${tree.errors} 不可读" } else { "${tree.errors} unreadable" }, tx_dim)
                     }
                     if tree.skipped_cloud_dirs > 0u64 {
-                        v.label_styled("${tree.skipped_cloud_dirs} cloud", tx_dim)
+                        v.label_styled(if s.is_zh { "${tree.skipped_cloud_dirs} 云端跳过" } else { "${tree.skipped_cloud_dirs} cloud" }, tx_dim)
                     }
                     if s.scanning {
                         let secs = (s.scan_elapsed_s * 10.0).to_u64()
-                        v.label_styled("Refreshing… ${engine.format_count(s.prog_files)} files · ${secs / 10u64}.${secs % 10u64}s", tx_warn)
+                        let pfs = engine.format_count(s.prog_files)
+                        let s_txt = if s.is_zh { "刷新中… $pfs 个文件 · ${secs / 10u64}.${secs % 10u64}s" } else { "Refreshing… $pfs files · ${secs / 10u64}.${secs % 10u64}s" }
+                        v.label_styled(s_txt, tx_warn)
                     } else if s.from_cache {
-                        v.label_styled("Cached snapshot · click Rescan to refresh", tx_warn)
+                        v.label_styled(tr(s.is_zh, "已加载快照 · 点击「重扫」刷新", "Cached snapshot · click Rescan to refresh"), tx_warn)
                     } else {
                         let ms = tree.scan_ns / 1000000u64
-                        v.label_styled("scanned in ${ms / 1000u64}.${(ms % 1000u64) / 100u64}s", tx_dim)
+                        let sc_txt = if s.is_zh { "扫描耗时 ${ms / 1000u64}.${(ms % 1000u64) / 100u64}s" } else { "scanned in ${ms / 1000u64}.${(ms % 1000u64) / 100u64}s" }
+                        v.label_styled(sc_txt, tx_dim)
                     }
                 }
             } else {
@@ -995,16 +1040,16 @@ fn draw_app(s: AppState, mut v: ui.View<Msg>) {
         v.col("ctx_backdrop", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: mx, top: my, right: 0.0, bottom: 0.0 } }) { mut v =>
             v.col("ctx_menu", ui.Box { style: bg_ctx_menu, w: .Fixed { pt: menu_w }, h: .Hug, gap: 2.0 }) { mut v =>
                 if cm.is_dir {
-                    v.button_box("ctx_zoom", "打开 / 放大查看", .Fill, .Fixed { pt: 30.0 }, ctx_item, .CtxZoomIn)
+                    v.button_box("ctx_zoom", tr(s.is_zh, "打开 / 放大查看", "Open / Zoom In"), .Fill, .Fixed { pt: 30.0 }, ctx_item, .CtxZoomIn)
                 }
-                v.button_box("ctx_rev", "在访达中显示", .Fill, .Fixed { pt: 30.0 }, ctx_item, .CtxReveal)
-                v.button_box("ctx_copy", "复制路径", .Fill, .Fixed { pt: 30.0 }, ctx_item, .CtxCopyPath)
-                let prot_lbl = if is_prot { "移出保护名单" } else { "加入保护名单" }
+                v.button_box("ctx_rev", tr(s.is_zh, "在访达中显示", "Reveal in Finder"), .Fill, .Fixed { pt: 30.0 }, ctx_item, .CtxReveal)
+                v.button_box("ctx_copy", tr(s.is_zh, "复制路径", "Copy Path"), .Fill, .Fixed { pt: 30.0 }, ctx_item, .CtxCopyPath)
+                let prot_lbl = if is_prot { tr(s.is_zh, "移出保护名单", "Remove from Protected") } else { tr(s.is_zh, "加入保护名单", "Add to Protected") }
                 v.button_box("ctx_prot", prot_lbl, .Fill, .Fixed { pt: 30.0 }, ctx_item, .CtxToggleProtect)
                 v.row("ctx_div", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(8.0, 3.0) }) { mut v =>
                     v.row("ctx_line", ui.Box { style: ctx_sep, w: .Fill, h: .Fixed { pt: 1.0 } }) { mut _v => () }
                 }
-                v.button_box("ctx_trash", "移到废纸篓", .Fill, .Fixed { pt: 30.0 }, ctx_item_danger, .CtxMoveToTrash)
+                v.button_box("ctx_trash", tr(s.is_zh, "移到废纸篓", "Move to Trash"), .Fill, .Fixed { pt: 30.0 }, ctx_item_danger, .CtxMoveToTrash)
             }
         }
         v.on_input { move ev =>
@@ -1041,7 +1086,7 @@ fn draw_app(s: AppState, mut v: ui.View<Msg>) {
             v.col("confirm_card", ui.Box { style: bg_modal, w: .Fixed { pt: 430.0 }, h: .Hug, gap: 12.0 }) { mut v =>
                 v.row("cf_hdr", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
                     v.icon_styled("cf_ico", "exclamationmark.triangle.fill", ui.Size { w: 20.0, h: 20.0 }, ui.IconSpec { pt_size: 19.0 }, tx_warn)
-                    v.label_styled("Move protected item to Trash?", tx_title)
+                    v.label_styled(tr(s.is_zh, "确认将受保护项目移到废纸篓？", "Move protected item to Trash?"), tx_title)
                 }
                 v.label_styled(ct.reason, tx_modal_warn)
                 v.col("cf_path", ui.Box { style: bg_path_box, w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
@@ -1054,10 +1099,10 @@ fn draw_app(s: AppState, mut v: ui.View<Msg>) {
                     }
                     v.label_styled(trunc_head(ct.path, 52u64), tx_dim)
                 }
-                v.label_styled("This only moves the item to ~/.Trash (reversible). AI cleanup still cannot modify protected locations.", tx_dim)
+                v.label_styled(tr(s.is_zh, "此操作仅将项目移到 ~/.Trash（可恢复）。AI 清理仍无法修改受保护目录。", "This only moves the item to ~/.Trash (reversible). AI cleanup still cannot modify protected locations."), tx_dim)
                 v.row("cf_btns", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, gap: 10.0 }) { mut v =>
-                    v.button_box("cf_cancel", "Cancel", .Fill, .Fill, btn_secondary, .CancelConfirmTrash)
-                    v.button_box("cf_ok", "Move to Trash", .Fill, .Fill, btn_danger, .ConfirmMoveToTrash)
+                    v.button_box("cf_cancel", tr(s.is_zh, "取消", "Cancel"), .Fill, .Fill, btn_secondary, .CancelConfirmTrash)
+                    v.button_box("cf_ok", tr(s.is_zh, "移到废纸篓", "Move to Trash"), .Fill, .Fill, btn_danger, .ConfirmMoveToTrash)
                 }
             }
         }
@@ -1101,14 +1146,14 @@ fn draw_app(s: AppState, mut v: ui.View<Msg>) {
             v.col("prot_card", ui.Box { style: bg_pmodal, w: .Fixed { pt: modal_w }, h: .Hug, gap: 12.0 }) { mut v =>
                 v.row("pm_hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
                     v.icon_styled("pm_ico", "shield.fill", ui.Size { w: 18.0, h: 18.0 }, ui.IconSpec { pt_size: 17.0 }, tx_ok)
-                    v.label_styled("保护名单（${s.protected_paths.len()} 项）", tx_title)
+                    v.label_styled(if s.is_zh { "保护名单（${s.protected_paths.len()} 项）" } else { "Protected List (${s.protected_paths.len()})" }, tx_title)
                     v.row("pm_sp", ui.Box { w: .Fill, h: .Hug }) { mut _v => () }
                 }
-                v.label_styled("名单中的目录及其子路径会被排除出「可清理空间」、「应用残留」和「AI 计划」。", tx_dim)
+                v.label_styled(tr(s.is_zh, "名单中的目录及其子路径会被排除出「可清理空间」、「应用残留」和「AI 计划」。", "Paths in this list (and their subfolders) are excluded from Clean Up, App Leftovers, and AI Plans."), tx_dim)
                 if s.protected_paths.len() == 0u64 {
                     v.col("pm_empty", ui.Box { style: bg_prow, w: .Fill, h: .Hug, pad: ui.Insets.all(16.0), align: .Center }) { mut v =>
-                        v.label_styled("暂无受保护目录", tx_body)
-                        v.label_styled("在左侧树、Treemap 或清理列表中右键任意目录，选择「加入保护名单」即可。", tx_dim)
+                        v.label_styled(tr(s.is_zh, "暂无受保护目录", "No protected directories yet"), tx_body)
+                        v.label_styled(tr(s.is_zh, "在左侧树、Treemap 或清理列表中右键任意目录，选择「加入保护名单」即可。", "Right-click any folder in the tree, treemap, or cleanup list and choose Add to Protected."), tx_dim)
                     }
                 } else {
                     let list_h: f32 = if s.protected_paths.len() > 5u64 { 380.0 } else { (s.protected_paths.len().to_f32() * 76.0) }
@@ -1128,7 +1173,7 @@ fn draw_app(s: AppState, mut v: ui.View<Msg>) {
                                         v.label_styled(disp, tx_prot_path)
                                     }
                                     v.row("pmb_$pi", ui.Box { w: .Fixed { pt: 64.0 }, h: .Fixed { pt: 28.0 } }) { mut v =>
-                                        v.button_box("pm_rm_$pi", "移除", .Fill, .Fill, btn_pm_rm, .RemoveProtected(pi))
+                                        v.button_box("pm_rm_$pi", tr(s.is_zh, "移除", "Remove"), .Fill, .Fill, btn_pm_rm, .RemoveProtected(pi))
                                     }
                                 }
                             }
@@ -1137,7 +1182,7 @@ fn draw_app(s: AppState, mut v: ui.View<Msg>) {
                 }
                 v.row("pm_foot", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, gap: 10.0 }) { mut v =>
                     v.row("pm_fsp", ui.Box { w: .Fill, h: .Hug }) { mut _v => () }
-                    v.button_box("pm_close", "关闭", .Fixed { pt: 96.0 }, .Fill, btn_secondary, .CloseProtectedModal)
+                    v.button_box("pm_close", tr(s.is_zh, "关闭", "Close"), .Fixed { pt: 96.0 }, .Fill, btn_secondary, .CloseProtectedModal)
                 }
             }
         }
@@ -1325,11 +1370,13 @@ fn draw_cleanup_tab(
     // Header
     v.row("cu_hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets.xy(14.0, 6.0) }) { mut v =>
         v.col("cu_hl", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-            v.label_styled("可清理空间", tx_title)
-            v.label_styled("共 ${engine.format_bytes(total)} · ${s.candidates.len()} 个目录", tx_dim)
+            v.label_styled(tr(s.is_zh, "可清理空间", "Reclaimable"), tx_title)
+            let tot_s = engine.format_bytes(total)
+            v.label_styled(if s.is_zh { "共 $tot_s · ${s.candidates.len()} 个目录" } else { "$tot_s in ${s.candidates.len()} folders" }, tx_dim)
         }
-        v.row("cu_pw", ui.Box { w: .Fixed { pt: 108.0 }, h: .Fixed { pt: 28.0 } }) { mut v =>
-            v.button_box("cu_prot_btn", "保护名单 (${s.protected_paths.len()})", .Fill, .Fill, btn_row_act, .ToggleProtectedModal)
+        v.row("cu_pw", ui.Box { w: .Fixed { pt: 112.0 }, h: .Fixed { pt: 28.0 } }) { mut v =>
+            let plbl = if s.is_zh { "保护名单 (${s.protected_paths.len()})" } else { "Protected (${s.protected_paths.len()})" }
+            v.button_box("cu_prot_btn", plbl, .Fill, .Fill, btn_row_act, .ToggleProtectedModal)
         }
     }
 
@@ -1348,11 +1395,12 @@ fn draw_cleanup_tab(
         })
         v.row("sent_pad", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(12.0, 4.0) }) { mut v =>
             v.col("sent_card", ui.Box { style: sent_bg, w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
-                v.label_styled("已移到废纸篓：${s.sentinel_app}", tx_warn)
-                v.label_styled("发现 ${s.sentinel_items.len()} 个残留 · ${engine.format_bytes(s_tot)}", tx_dim)
+                v.label_styled(if s.is_zh { "已移到废纸篓：${s.sentinel_app}" } else { "Trashed ${s.sentinel_app}" }, tx_warn)
+                let stot_s = engine.format_bytes(s_tot)
+                v.label_styled(if s.is_zh { "发现 ${s.sentinel_items.len()} 个残留 · $stot_s" } else { "${s.sentinel_items.len()} leftover(s) · $stot_s" }, tx_dim)
                 v.row("sent_btns", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, gap: 6.0 }) { mut v =>
-                    v.button_box("sent_go", "清理残留", .Fill, .Fill, btn_primary, .TrashSentinelAll)
-                    v.button_box("sent_no", "忽略", .Fixed { pt: 64.0 }, .Fill, btn_row_act, .DismissSentinel)
+                    v.button_box("sent_go", tr(s.is_zh, "清理残留", "Trash Leftovers"), .Fill, .Fill, btn_primary, .TrashSentinelAll)
+                    v.button_box("sent_no", tr(s.is_zh, "忽略", "Dismiss"), .Fixed { pt: 72.0 }, .Fill, btn_row_act, .DismissSentinel)
                 }
             }
         }
@@ -1373,11 +1421,12 @@ fn draw_cleanup_tab(
                         v.col("cum_$i", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
                             v.label_styled(trunc_head(c.display, 32u64), tx_body)
                             if blocked {
-                                v.label_styled("受保护目录 · 请手动确认", tx_warn)
+                                v.label_styled(tr(s.is_zh, "受保护目录 · 请手动确认", "Protected folder · review manually"), tx_warn)
                             } else if c.recently_used {
-                                v.label_styled("近期使用 · ${trunc_tail(c.reason, 22u64)}", tx_warn)
+                                let kdesc = kind_desc(c.kind, s.is_zh)
+                                v.label_styled(if s.is_zh { "近期使用 · ${trunc_tail(kdesc, 22u64)}" } else { "Used recently · ${trunc_tail(kdesc, 24u64)}" }, tx_warn)
                             } else {
-                                v.label_styled(c.reason, tx_dim)
+                                v.label_styled(kind_desc(c.kind, s.is_zh), tx_dim)
                             }
                         }
                         v.col("cus_$i", ui.Box { w: .Fixed { pt: 74.0 }, h: .Hug, align: .End }) { mut v =>
@@ -1399,8 +1448,8 @@ fn draw_cleanup_tab(
             // Zero-extra-IO Orphan / App Leftover Residue Section
             if s.orphans.len() > 0u64 {
                 v.col("or_hdr", ui.Box { w: .Fill, h: .Hug, gap: 2.0, pad: ui.Insets { left: 14.0, top: 14.0, right: 14.0, bottom: 4.0 } }) { mut v =>
-                    v.label_styled("应用残留 (${s.orphans.len()})", tx_title)
-                    v.label_styled("未找到对应已安装应用 · 删除前请核对", tx_dim)
+                    v.label_styled(if s.is_zh { "应用残留 (${s.orphans.len()})" } else { "App Leftovers (${s.orphans.len()})" }, tx_title)
+                    v.label_styled(tr(s.is_zh, "未找到对应已安装应用 · 删除前请核对", "No matching installed app · review before trashing"), tx_dim)
                 }
                 let show_or = std.num.min(s.orphans.len(), 15u64)
                 for oi in 0u64..show_or {
@@ -1411,8 +1460,8 @@ fn draw_cleanup_tab(
                                 v.label_styled(trunc_tail(o.name, 22u64), tx_body)
                                 v.label_styled("${o.location} · ${engine.format_bytes(o.bytes)}", tx_dim)
                             }
-                            v.row("orb_$oi", ui.Box { w: .Fixed { pt: 98.0 }, h: .Fixed { pt: 28.0 } }) { mut v =>
-                                v.button_box("ort_$oi", "移到废纸篓", .Fill, .Fill, btn_row_act, .TrashOrphan(oi))
+                            v.row("orb_$oi", ui.Box { w: .Fixed { pt: 102.0 }, h: .Fixed { pt: 28.0 } }) { mut v =>
+                                v.button_box("ort_$oi", tr(s.is_zh, "移到废纸篓", "Move to Trash"), .Fill, .Fill, btn_row_act, .TrashOrphan(oi))
                             }
                         }
                         v.row("orh_$oi", ui.Box { style: bg_hairline, w: .Fill, h: .Fixed { pt: 1.0 } }) { mut _v => () }
@@ -1434,13 +1483,15 @@ fn draw_cleanup_tab(
     // Pinned full-width footer
     v.row("cu_fdiv", ui.Box { style: bg_hairline, w: .Fill, h: .Fixed { pt: 1.0 } }) { mut _v => () }
     v.col("cu_foot", ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets.all(12.0) }) { mut v =>
+        let ag_nm = default_agent_display_name(s)
         v.row("cu_ai_r", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 } }) { mut v =>
-            v.button_box("btn_ai_go", "✦  使用 ${default_agent_display_name(s)} 智能清理", .Fill, .Fill, btn_primary, .StartAgentRun)
+            v.button_box("btn_ai_go", if s.is_zh { "✦  使用 $ag_nm 智能清理" } else { "✦  Clean up with $ag_nm" }, .Fill, .Fill, btn_primary, .StartAgentRun)
         }
         let trash_lbl = if picked_count == 0u64 {
-            "请选择要清理的目录"
+            tr(s.is_zh, "请选择要清理的目录", "Select folders to clean up")
         } else {
-            "移到废纸篓 ($picked_count) · ${engine.format_bytes(picked_bytes)}"
+            let pb = engine.format_bytes(picked_bytes)
+            if s.is_zh { "移到废纸篓 ($picked_count) · $pb" } else { "Move $picked_count to Trash · $pb" }
         }
         v.row("cu_tr_r", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 } }) { mut v =>
             v.button_box("btn_trash_picked", trash_lbl, .Fill, .Fill, if picked_count == 0u64 { btn_secondary_dim } else { btn_secondary }, .TrashSelectedCands)
@@ -1471,14 +1522,14 @@ fn draw_agent_tab(
     }
     v.col("ai_hdr", ui.Box { w: .Fill, h: .Hug, gap: 2.0, pad: ui.Insets.xy(14.0, 6.0) }) { mut v =>
         let hdr = match s.agent_phase {
-            .Idle => "AI Cleanup (ACP)"
-            .Thinking => "${s.agent_name} is looking…"
-            .Planned => "Here's the plan"
-            .Trashing => "Moving to Trash…"
-            .Staged => "Staged in Trash"
-            .Deleting => "Deleting…"
-            .Done => "All clean"
-            .Failed => "${s.agent_name} couldn't finish"
+            .Idle => tr(s.is_zh, "AI 智能清理 (ACP)", "AI Cleanup (ACP)")
+            .Thinking => if s.is_zh { "${s.agent_name} 正在分析…" } else { "${s.agent_name} is looking…" }
+            .Planned => tr(s.is_zh, "清理计划已生成", "Here's the plan")
+            .Trashing => tr(s.is_zh, "正在移到废纸篓…", "Moving to Trash…")
+            .Staged => tr(s.is_zh, "已暂存至废纸篓", "Staged in Trash")
+            .Deleting => tr(s.is_zh, "正在彻底删除…", "Deleting…")
+            .Done => tr(s.is_zh, "清理完成", "All clean")
+            .Failed => if s.is_zh { "${s.agent_name} 执行失败" } else { "${s.agent_name} couldn't finish" }
         }
         v.label_styled(hdr, tx_title)
         if !s.agent_summary.is_empty() {
@@ -1488,7 +1539,8 @@ fn draw_agent_tab(
             v.label_styled(s.agent_error, tx_err)
         }
         if s.agent_phase is .Done {
-            v.label_styled("Reclaimed ~${engine.format_bytes(s.reclaimed_bytes)} on disk", tx_ok)
+            let rb = engine.format_bytes(s.reclaimed_bytes)
+            v.label_styled(if s.is_zh { "本轮释放约 $rb" } else { "Reclaimed ~$rb on disk" }, tx_ok)
         }
     }
 
@@ -1511,14 +1563,14 @@ fn draw_agent_tab(
                     let tag = if c.action == "command" { c.command } else if c.paths.len() > 0u64 { c.paths[0u64] } else { "" }
                     v.label_styled(trunc_head(tag, 38u64), tx_dim)
                     if c.blocked_reason is .Some(why) {
-                        v.label_styled("Blocked: $why", tx_warn)
+                        v.label_styled(if s.is_zh { "已拦截：$why" } else { "Blocked: $why" }, tx_warn)
                     } else {
                         match c.status {
-                            .Running => v.label_styled("Working…", tx_warn)
-                            .InTrash => v.label_styled("In Trash", tx_ok)
-                            .Done => v.label_styled("Deleted", tx_ok)
-                            .Failed => v.label_styled("Failed: ${c.status_msg}", tx_err)
-                            .Skipped => v.label_styled("Skipped", tx_dim)
+                            .Running => v.label_styled(tr(s.is_zh, "处理中…", "Working…"), tx_warn)
+                            .InTrash => v.label_styled(tr(s.is_zh, "已在废纸篓", "In Trash"), tx_ok)
+                            .Done => v.label_styled(tr(s.is_zh, "已删除", "Deleted"), tx_ok)
+                            .Failed => v.label_styled(if s.is_zh { "失败：${c.status_msg}" } else { "Failed: ${c.status_msg}" }, tx_err)
+                            .Skipped => v.label_styled(tr(s.is_zh, "已跳过", "Skipped"), tx_dim)
                             .Waiting => ()
                         }
                     }
@@ -1530,31 +1582,32 @@ fn draw_agent_tab(
     v.col("ai_foot", ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets.all(12.0) }) { mut v =>
         match s.agent_phase {
             .Idle => v.row("ai_st_r", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 } }) { mut v =>
-                v.button_box("ai_start", "✦  Clean up with ${default_agent_display_name(s)}", .Fill, .Fill, btn_primary, .StartAgentRun)
+                let anm = default_agent_display_name(s)
+                v.button_box("ai_start", if s.is_zh { "✦  使用 $anm 智能清理" } else { "✦  Clean up with $anm" }, .Fill, .Fill, btn_primary, .StartAgentRun)
             }
             .Thinking => v.row("ai_sp_r", ui.Box { w: .Fill, h: .Fixed { pt: 38.0 } }) { mut v =>
-                v.button_box("ai_stop", "Stop Agent", .Fill, .Fill, btn_danger, .StopAgentRun)
+                v.button_box("ai_stop", tr(s.is_zh, "停止分析", "Stop Agent"), .Fill, .Fill, btn_danger, .StopAgentRun)
             }
             .Planned => {
                 v.row("ai_tr_r", ui.Box { w: .Fill, h: .Fixed { pt: 38.0 } }) { mut v =>
-                    v.button_box("ai_trash", "Step 1: Move Selected to Trash", .Fill, .Fill, btn_primary, .MovePlanToTrash)
+                    v.button_box("ai_trash", tr(s.is_zh, "第 1 步：将所选移到废纸篓", "Step 1: Move Selected to Trash"), .Fill, .Fill, btn_primary, .MovePlanToTrash)
                 }
                 v.row("ai_cl_r", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 } }) { mut v =>
-                    v.button_box("ai_clear", "Cancel", .Fill, .Fill, btn_secondary, .ClearAgentRun)
+                    v.button_box("ai_clear", tr(s.is_zh, "取消", "Cancel"), .Fill, .Fill, btn_secondary, .ClearAgentRun)
                 }
             }
             .Staged => {
                 v.row("ai_dl_r", ui.Box { w: .Fill, h: .Fixed { pt: 38.0 } }) { mut v =>
-                    v.button_box("ai_del", "Step 2: Delete for Good", .Fill, .Fill, btn_danger, .DeletePlanForGood)
+                    v.button_box("ai_del", tr(s.is_zh, "第 2 步：彻底删除", "Step 2: Delete for Good"), .Fill, .Fill, btn_danger, .DeletePlanForGood)
                 }
                 v.row("ai_kp_r", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 } }) { mut v =>
-                    v.button_box("ai_keep", "Keep in Trash", .Fill, .Fill, btn_secondary, .ClearAgentRun)
+                    v.button_box("ai_keep", tr(s.is_zh, "保留在废纸篓", "Keep in Trash"), .Fill, .Fill, btn_secondary, .ClearAgentRun)
                 }
             }
-            .Trashing => v.label_styled("Moving items to Trash…", tx_dim)
-            .Deleting => v.label_styled("Deleting in background…", tx_dim)
+            .Trashing => v.label_styled(tr(s.is_zh, "正在移到废纸篓…", "Moving items to Trash…"), tx_dim)
+            .Deleting => v.label_styled(tr(s.is_zh, "正在后台删除…", "Deleting in background…"), tx_dim)
             .Done | .Failed => v.row("ai_rs_r", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 } }) { mut v =>
-                v.button_box("ai_reset", "Done", .Fill, .Fill, btn_secondary, .ClearAgentRun)
+                v.button_box("ai_reset", tr(s.is_zh, "完成", "Done"), .Fill, .Fill, btn_secondary, .ClearAgentRun)
             }
         }
     }
@@ -1643,7 +1696,7 @@ fn draw_agent_done_view(
             v.col("done_hero", ui.Box { style: bg_hero, w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
                 v.row("done_hero_hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
                     v.icon_styled("done_ico", "checkmark.circle.fill", ui.Size { w: 19.0, h: 19.0 }, ui.IconSpec { pt_size: 18.0 }, tx_ok)
-                    v.label_styled("Cleanup Complete", tx_title)
+                    v.label_styled(tr(s.is_zh, "清理完成", "Cleanup Complete"), tx_title)
                     v.row("done_hsp", ui.Box { w: .Fill, h: .Hug }) { mut _v => () }
                     if !s.agent_name.is_empty() {
                         v.row("done_ag_pill", ui.Box { style: bg_agent_badge, w: .Hug, h: .Hug }) { mut v =>
@@ -1660,11 +1713,11 @@ fn draw_agent_done_view(
                 }
                 v.label_styled(big_lbl, tx_hero_num)
                 let sub_lbl = if is_measured {
-                    "reclaimed on disk this round"
+                    tr(s.is_zh, "本轮实际释放磁盘空间", "reclaimed on disk this round")
                 } else if reclaimed_show > 0u64 {
-                    "estimated · APFS reclaiming in background"
+                    tr(s.is_zh, "预估释放 · APFS 正在后台回收", "estimated · APFS reclaiming in background")
                 } else {
-                    "no extra disk blocks freed this round"
+                    tr(s.is_zh, "本轮无额外磁盘块释放", "no extra disk blocks freed this round")
                 }
                 v.label_styled(sub_lbl, tx_hero_sub)
             }
@@ -1672,10 +1725,11 @@ fn draw_agent_done_view(
             // 2. Storage Overview Card with proportional bar
             v.col("done_disk", ui.Box { style: bg_card, w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
                 v.row("dd_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                    v.label_styled("Storage Overview", tx_body)
+                    v.label_styled(tr(s.is_zh, "存储空间总览", "Storage Overview"), tx_body)
                     v.row("dd_sp", ui.Box { w: .Fill, h: .Hug }) { mut _v => () }
                     if total_vol > 0u64 {
-                        v.label_styled("${engine.format_bytes(total_vol)} total", tx_dim)
+                        let tv = engine.format_bytes(total_vol)
+                        v.label_styled(if s.is_zh { "总容量 $tv" } else { "$tv total" }, tx_dim)
                     }
                 }
 
@@ -1705,19 +1759,19 @@ fn draw_agent_done_view(
                 v.col("dd_rows", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
                     v.row("ddr_u", ui.Box { w: .Fill, h: .Hug, gap: 7.0, align: .Center }) { mut v =>
                         v.row("dd_du", ui.Box { style: bg_dot_used, w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 } }) { mut _v => () }
-                        v.label_styled("Used now", tx_dim)
+                        v.label_styled(tr(s.is_zh, "当前已用", "Used now"), tx_dim)
                         v.row("dd_su", ui.Box { w: .Fill, h: .Hug }) { mut _v => () }
                         v.label_styled("${engine.format_bytes(used_now)}  (${used_pct}%)", tx_num)
                     }
                     v.row("ddr_f", ui.Box { w: .Fill, h: .Hug, gap: 7.0, align: .Center }) { mut v =>
                         v.row("dd_df", ui.Box { style: bg_dot_free, w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 } }) { mut _v => () }
-                        v.label_styled("Free now", tx_body)
+                        v.label_styled(tr(s.is_zh, "当前可用", "Free now"), tx_body)
                         v.row("dd_sf", ui.Box { w: .Fill, h: .Hug }) { mut _v => () }
                         v.label_styled("${engine.format_bytes(free_now)}  (${free_pct}%)", tx_ok)
                     }
                     v.row("ddr_b", ui.Box { w: .Fill, h: .Hug, gap: 7.0, align: .Center }) { mut v =>
                         v.row("dd_db", ui.Box { style: bg_dot_dim, w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 } }) { mut _v => () }
-                        v.label_styled("Free before", tx_dim)
+                        v.label_styled(tr(s.is_zh, "清理前可用", "Free before"), tx_dim)
                         v.row("dd_sb", ui.Box { w: .Fill, h: .Hug }) { mut _v => () }
                         v.label_styled(engine.format_bytes(free_before), tx_num)
                     }
@@ -1728,21 +1782,21 @@ fn draw_agent_done_view(
             v.row("done_stats", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
                 v.col("ds_ok", ui.Box { style: bg_pill, w: .Fill, h: .Hug, gap: 1.0, align: .Center }) { mut v =>
                     v.label_styled("$n_done", tx_stat_ok)
-                    v.label_styled("Deleted", tx_dim)
+                    v.label_styled(tr(s.is_zh, "已删除", "Deleted"), tx_dim)
                 }
                 v.col("ds_fl", ui.Box { style: bg_pill, w: .Fill, h: .Hug, gap: 1.0, align: .Center }) { mut v =>
                     v.label_styled("$n_fail", if n_fail > 0u64 { tx_stat_err } else { tx_stat_dim })
-                    v.label_styled("Failed", tx_dim)
+                    v.label_styled(tr(s.is_zh, "失败", "Failed"), tx_dim)
                 }
                 v.col("ds_sk", ui.Box { style: bg_pill, w: .Fill, h: .Hug, gap: 1.0, align: .Center }) { mut v =>
                     v.label_styled("$n_skip", tx_stat_dim)
-                    v.label_styled("Skipped", tx_dim)
+                    v.label_styled(tr(s.is_zh, "已跳过", "Skipped"), tx_dim)
                 }
             }
 
             // 4. Item Results List
             if s.plan_cards.len() > 0u64 {
-                v.label_styled("Details", tx_dim)
+                v.label_styled(tr(s.is_zh, "明细", "Details"), tx_dim)
                 for i in 0u64..s.plan_cards.len() {
                     let c = s.plan_cards[i]
                     v.col("dr_$i", ui.Box { style: bg_card, w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
@@ -1752,9 +1806,9 @@ fn draw_agent_done_view(
                             v.label_styled(engine.format_bytes(c.bytes), tx_num)
                         }
                         match c.status {
-                            .Done => v.label_styled("✓ Deleted", tx_ok)
-                            .Failed => v.label_styled("✕ Failed: ${trunc_tail(c.status_msg, 34u64)}", tx_err)
-                            _ => v.label_styled("Skipped", tx_dim)
+                            .Done => v.label_styled(tr(s.is_zh, "✓ 已删除", "✓ Deleted"), tx_ok)
+                            .Failed => v.label_styled(if s.is_zh { "✕ 失败：${trunc_tail(c.status_msg, 34u64)}" } else { "✕ Failed: ${trunc_tail(c.status_msg, 34u64)}" }, tx_err)
+                            _ => v.label_styled(tr(s.is_zh, "已跳过", "Skipped"), tx_dim)
                         }
                     }
                 }
@@ -1766,9 +1820,13 @@ fn draw_agent_done_view(
     v.row("done_fdiv", ui.Box { style: bg_hairline, w: .Fill, h: .Fixed { pt: 1.0 } }) { mut _v => () }
     v.col("done_foot", ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets.all(12.0) }) { mut v =>
         v.row("done_ok_r", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 } }) { mut v =>
-            v.button_box("done_ok", "Done", .Fill, .Fill, btn_primary, .FinishCleanupDone)
+            v.button_box("done_ok", tr(s.is_zh, "完成", "Done"), .Fill, .Fill, btn_primary, .FinishCleanupDone)
         }
-        let re_lbl = if s.scanning { "Rescanning disk…" } else { "✦  Run Another AI Plan" }
+        let re_lbl = if s.scanning {
+            tr(s.is_zh, "正在重扫磁盘…", "Rescanning disk…")
+        } else {
+            tr(s.is_zh, "✦  再跑一次 AI 清理", "✦  Run Another AI Plan")
+        }
         v.row("done_re_r", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 } }) { mut v =>
             v.button_box("done_again", re_lbl, .Fill, .Fill, btn_secondary, .StartAgentRun)
         }
@@ -1795,7 +1853,7 @@ fn draw_reports_tab(
     tx_err: ui.StyleId,
 ) {
     let now_s = if s.last_sample_s > 0i64 { s.last_sample_s } else { 0i64 }
-    let rep = engine.build_storage_report(s.history.view_of(), s.report_period, now_s, s.free_bytes, s.used_bytes)
+    let rep = engine.build_storage_report_lang(s.history.view_of(), s.report_period, now_s, s.free_bytes, s.used_bytes, s.is_zh)
 
     let bg_hero_ok = v.style(ui.Style {
         bg: .Some(c_rgb(0x1B1F28u32, 1.0))
@@ -1837,9 +1895,9 @@ fn draw_reports_tab(
     // Period switcher: 日报 | 周报 | 月报
     v.row("rp_seg_pad", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 12.0, top: 2.0, right: 12.0, bottom: 6.0 } }) { mut v =>
         v.row("rp_seg", ui.Box { style: bg_seg_wrap, w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-            v.button_box("rp_d", "日报 Day", .Fill, .Fixed { pt: 28.0 }, if s.report_period is .Day { seg_on } else { seg_off }, .SetReportPeriod(.Day))
-            v.button_box("rp_w", "周报 Week", .Fill, .Fixed { pt: 28.0 }, if s.report_period is .Week { seg_on } else { seg_off }, .SetReportPeriod(.Week))
-            v.button_box("rp_m", "月报 Month", .Fill, .Fixed { pt: 28.0 }, if s.report_period is .Month { seg_on } else { seg_off }, .SetReportPeriod(.Month))
+            v.button_box("rp_d", tr(s.is_zh, "日报", "Day"), .Fill, .Fixed { pt: 28.0 }, if s.report_period is .Day { seg_on } else { seg_off }, .SetReportPeriod(.Day))
+            v.button_box("rp_w", tr(s.is_zh, "周报", "Week"), .Fill, .Fixed { pt: 28.0 }, if s.report_period is .Week { seg_on } else { seg_off }, .SetReportPeriod(.Week))
+            v.button_box("rp_m", tr(s.is_zh, "月报", "Month"), .Fill, .Fixed { pt: 28.0 }, if s.report_period is .Month { seg_on } else { seg_off }, .SetReportPeriod(.Month))
         }
     }
 
@@ -1858,7 +1916,7 @@ fn draw_reports_tab(
                 } else if rep.delta_used_bytes < -1000000i64 {
                     "−${engine.format_bytes((0i64 - rep.delta_used_bytes).to_u64())}"
                 } else {
-                    "Stable"
+                    tr(s.is_zh, "保持稳定", "Stable")
                 }
                 let big_st = if rep.delta_used_bytes > 1000000i64 {
                     tx_hero_err
@@ -1876,24 +1934,24 @@ fn draw_reports_tab(
             v.row("rp_kpis", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
                 v.col("rk_f", ui.Box { style: bg_pill, w: .Fill, h: .Hug, gap: 1.0, align: .Center }) { mut v =>
                     v.label_styled(engine.format_short_gb(rep.free_now), tx_ok)
-                    v.label_styled("Free", tx_dim)
+                    v.label_styled(tr(s.is_zh, "可用", "Free"), tx_dim)
                 }
                 v.col("rk_u", ui.Box { style: bg_pill, w: .Fill, h: .Hug, gap: 1.0, align: .Center }) { mut v =>
                     v.label_styled(engine.format_short_gb(rep.used_now), tx_body)
-                    v.label_styled("Used", tx_dim)
+                    v.label_styled(tr(s.is_zh, "已用", "Used"), tx_dim)
                 }
                 v.col("rk_l", ui.Box { style: bg_pill, w: .Fill, h: .Hug, gap: 1.0, align: .Center }) { mut v =>
                     v.label_styled(engine.format_short_gb(rep.low_free_bytes), tx_num)
-                    v.label_styled("Min Free", tx_dim)
+                    v.label_styled(tr(s.is_zh, "最低可用", "Min Free"), tx_dim)
                 }
             }
 
             // 3. Breakdown Bars Card
             v.col("rp_bk_card", ui.Box { style: bg_card, w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
                 v.row("rp_bkh", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                    v.label_styled("Storage Trend", tx_body)
+                    v.label_styled(tr(s.is_zh, "存储趋势", "Storage Trend"), tx_body)
                     v.row("rp_bksp", ui.Box { w: .Fill, h: .Hug }) { mut _v => () }
-                    v.label_styled("${rep.sample_count} samples", tx_dim)
+                    v.label_styled(if s.is_zh { "${rep.sample_count} 条采样" } else { "${rep.sample_count} samples" }, tx_dim)
                 }
                 let bar_max: f32 = 326.0
                 for i in 0u64..rep.buckets.len() {
@@ -1907,7 +1965,8 @@ fn draw_reports_tab(
                         v.row("rbr_$i", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
                             v.label_styled(b.label, tx_body)
                             v.row("rbsp_$i", ui.Box { w: .Fill, h: .Hug }) { mut _v => () }
-                            v.label_styled("${engine.format_short_gb(b.free_bytes)} free", tx_dim)
+                            let fb = engine.format_short_gb(b.free_bytes)
+                            v.label_styled(if s.is_zh { "可用 $fb" } else { "$fb free" }, tx_dim)
                             v.label_styled(engine.format_signed_bytes(b.delta_used_bytes), d_st)
                         }
                         v.row("rbb_$i", ui.Box { style: bg_bar_track, w: .Fill, h: .Fixed { pt: 7.0 } }) { mut v =>
@@ -1923,11 +1982,12 @@ fn draw_reports_tab(
             if s.tray_changes.len() > 0u64 {
                 v.col("rp_chg_card", ui.Box { style: bg_card, w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
                     let chg_hdr = if s.tray_since_label.len() > 0u64 {
-                        "Changed most since ${s.tray_since_label}"
+                        if s.is_zh { "自 ${s.tray_since_label} 以来变化最大" } else { "Changed most since ${s.tray_since_label}" }
                     } else if s.tray_since_s > 0i64 {
-                        "Changed most since ${engine.format_hhmm(s.tray_since_s)}"
+                        let hh = engine.format_hhmm(s.tray_since_s)
+                        if s.is_zh { "自 $hh 以来变化最大" } else { "Changed most since $hh" }
                     } else {
-                        "Changed most recently"
+                        tr(s.is_zh, "最近变化最大", "Changed most recently")
                     }
                     v.label_styled(chg_hdr, tx_body)
                     for i in 0u64..s.tray_changes.len() {
@@ -1953,7 +2013,7 @@ fn draw_reports_tab(
                     font: ui.Font { size_pt: 12.5, face: ui.FACE_MEDIUM, align: .Center }
                 })
                 v.col("rp_undo_card", ui.Box { style: bg_card, w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
-                    v.label_styled("撤销历史 · 废纸篓中 ${s.undo_history.len()} 项", tx_body)
+                    v.label_styled(if s.is_zh { "撤销历史 · 废纸篓中 ${s.undo_history.len()} 项" } else { "Undo History · ${s.undo_history.len()} in Trash" }, tx_body)
                     let show_u = std.num.min(s.undo_history.len(), 6u64)
                     for ui_ix in 0u64..show_u {
                         let u = s.undo_history[ui_ix]
@@ -1963,7 +2023,7 @@ fn draw_reports_tab(
                                 v.label_styled(engine.format_bytes(u.bytes), tx_dim)
                             }
                             v.row("ub_$ui_ix", ui.Box { w: .Fixed { pt: 64.0 }, h: .Fixed { pt: 28.0 } }) { mut v =>
-                                v.button_box("ubtn_$ui_ix", "还原", .Fill, .Fill, btn_undo_act, .RestoreUndo(ui_ix))
+                                v.button_box("ubtn_$ui_ix", tr(s.is_zh, "还原", "Restore"), .Fill, .Fill, btn_undo_act, .RestoreUndo(ui_ix))
                             }
                         }
                     }
@@ -1975,9 +2035,9 @@ fn draw_reports_tab(
     // 6. Pinned Footer
     v.row("rp_fdiv", ui.Box { style: bg_hairline, w: .Fill, h: .Fixed { pt: 1.0 } }) { mut _v => () }
     v.col("rp_foot", ui.Box { w: .Fill, h: .Hug, gap: 6.0, pad: ui.Insets.all(12.0) }) { mut v =>
-        v.label_styled("Retention: 2 months (60 days) · history.tsv", tx_dim)
+        v.label_styled(tr(s.is_zh, "数据保留：2 个月（60 天）· history.tsv", "Retention: 2 months (60 days) · history.tsv"), tx_dim)
         v.row("rp_rf_r", ui.Box { w: .Fill, h: .Fixed { pt: 38.0 } }) { mut v =>
-            v.button_box("rp_refresh", "Refresh Report", .Fill, .Fill, btn_primary, .RefreshReport)
+            v.button_box("rp_refresh", tr(s.is_zh, "刷新报告", "Refresh Report"), .Fill, .Fill, btn_primary, .RefreshReport)
         }
     }
     let _ = btn_secondary
@@ -1997,7 +2057,7 @@ fn draw_agents_config_tab(
     tx_warn: ui.StyleId,
 ) {
     v.col("cfg_hdr", ui.Box { w: .Fill, h: .Hug, gap: 2.0, pad: ui.Insets.xy(14.0, 6.0) }) { mut v =>
-        v.label_styled("Agents", tx_title)
+        v.label_styled(tr(s.is_zh, "AI 代理配置", "Agents"), tx_title)
         v.label_styled("~/.config/disktree/config.toml · ACP-first", tx_dim)
     }
 
@@ -2015,13 +2075,13 @@ fn draw_agents_config_tab(
                     }
                     v.label_styled("${d.profile.transport.as_str()} · ${d.profile.command}", tx_dim)
                     let cur_model = d.profile.model ?? ""
-                    v.field("mdl_$i", "Model", cur_model, ui.FieldSpec { h: .Fixed { pt: 28.0 } }) { move txt =>
+                    v.field("mdl_$i", tr(s.is_zh, "模型", "Model"), cur_model, ui.FieldSpec { h: .Fixed { pt: 28.0 } }) { move txt =>
                         .EditAgentModel { ix: i, model: txt }
                     }
                     if is_def {
-                        v.label_styled("● Default agent", tx_ok)
+                        v.label_styled(tr(s.is_zh, "● 默认代理", "● Default agent"), tx_ok)
                     } else {
-                        v.button_styled("agp_$i", "Use as Default", btn_secondary, .PickDefaultAgent(i))
+                        v.button_styled("agp_$i", tr(s.is_zh, "设为默认", "Use as Default"), btn_secondary, .PickDefaultAgent(i))
                     }
                 }
             }
@@ -2030,10 +2090,10 @@ fn draw_agents_config_tab(
 
     v.col("cfg_foot", ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets.all(12.0) }) { mut v =>
         v.row("cfg_sv_r", ui.Box { w: .Fill, h: .Fixed { pt: 38.0 } }) { mut v =>
-            v.button_box("cfg_save", "Save config.toml", .Fill, .Fill, btn_primary, .SaveAgentConfig)
+            v.button_box("cfg_save", tr(s.is_zh, "保存 config.toml", "Save config.toml"), .Fill, .Fill, btn_primary, .SaveAgentConfig)
         }
         v.row("cfg_rf_r", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 } }) { mut v =>
-            v.button_box("cfg_refresh", "Re-scan Installed Agents", .Fill, .Fill, btn_secondary, .RefreshAgents)
+            v.button_box("cfg_refresh", tr(s.is_zh, "重新扫描已安装代理", "Re-scan Installed Agents"), .Fill, .Fill, btn_secondary, .RefreshAgents)
         }
     }
 }
@@ -2088,6 +2148,8 @@ pub fn main() -> u8 {
         state.installed_tokens = engine.collect_installed_app_tokens(state.home)
         state.protected_paths = engine.load_protected_paths(state.home)
         state.undo_history = engine.load_undo_history(state.home)
+        state.is_zh = engine.load_lang_is_zh(state.home)
+        engine.tray_set_lang_mac(state.is_zh)
         engine.record_history_sample(mut state.history, state.home, init_now_s, state.free_bytes, state.used_bytes)
         state.last_sample_s = init_now_s
         state.last_monitor_scan_s = init_now_s
@@ -2564,7 +2626,7 @@ pub fn main() -> u8 {
                                                             )
                                                             state.free_bytes = engine.volume_free_bytes_mac(state.scan_root)
                                                             state.used_bytes = engine.volume_used_bytes_mac(state.scan_root)
-                                                            let (b_ts, chg) = engine.diff_and_update_baseline(state.home, tree, now_s)
+                                                            let (b_ts, chg) = engine.diff_and_update_baseline_lang(state.home, tree, now_s, state.is_zh)
                                                             state.tray_since_s = b_ts
                                                             state.tray_since_label = if b_ts > 0i64 { engine.format_hhmm_local_mac(b_ts) } else { "" }
                                                             state.tray_changes = chg
@@ -3134,6 +3196,19 @@ if move t_opt is .Some(t) {
                                 .ToggleInspector => {
                                     state.show_inspector = !state.show_inspector
                                     state.map_dirty = true
+                                    r.invalidate_all()
+                                }
+                                .ToggleLang => {
+                                    state.is_zh = !state.is_zh
+                                    engine.save_lang_is_zh(state.home, state.is_zh)
+                                    let now_s = std.sys.Clock.wall().ns / 1000000000i64
+                                    if state.tree is .Some(t) {
+                                        let (b_ts, chg) = engine.diff_and_update_baseline_lang(state.home, t, now_s, state.is_zh)
+                                        state.tray_since_s = b_ts
+                                        state.tray_since_label = if b_ts > 0i64 { engine.format_hhmm_local_mac(b_ts) } else { "" }
+                                        state.tray_changes = chg
+                                    }
+                                    push_tray_update(state, now_s)
                                     r.invalidate_all()
                                 }
                                 .SetRightTab(tab) => {
