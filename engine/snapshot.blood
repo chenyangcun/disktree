@@ -1,0 +1,206 @@
+namespace engine
+
+pub const SNAP_MAGIC_0: u8 = 'D'
+pub const SNAP_MAGIC_1: u8 = 'T'
+pub const SNAP_MAGIC_2: u8 = 'S'
+pub const SNAP_MAGIC_3: u8 = 'N'
+pub const SNAP_VERSION: u32 = 1u32
+pub const SNAP_HEADER_U64S: u64 = 12u64
+pub const SNAP_MAX_NODES: u64 = 64000000u64
+pub const SNAP_MAX_BLOB: u64 = 2147483648u64
+
+pub struct LoadedSnapshot {
+    pub tree: Tree
+    pub saved_unix_s: i64
+}
+
+/// Stable 64-bit FNV-1a hash used to give each scan root its own snapshot file.
+pub fn snapshot_path_for_root(home: str, root: str) -> str {
+    let h: u64 = 14695981039346656037u64
+    let rb = std.bytes.of_str(root)
+    for i in 0u64..rb.len() {
+        h = (h ^ rb[i].to_u64()).wrapping_mul(1099511628211u64)
+    }
+    let hex_lo = hex_u64(h)
+    "$home/Library/Application Support/disktree/snapshot-$hex_lo.bin"
+}
+
+fn hex_u64(v: u64) -> str {
+    let digits = "0123456789abcdef"
+    let db = std.bytes.of_str(digits)
+    let out = Vec.with_capacity<u8>(16u64)
+    for i in 0u64..16u64 {
+        let shift = (15u64 - i) * 4u64
+        let nib = ((v >> shift) & 15u64)
+        out.push(db[nib])
+    }
+    lossy_utf8(out.view_of())
+}
+
+/// Atomically save a completed `Tree` snapshot via streaming raw C I/O (zero extra tree copy).
+pub fn save_snapshot(path: str, root: str, tree: Tree, saved_unix_s: i64) -> bool needs { MacFsSys, std.sys.Fs } {
+    if tree.cancelled || tree.len() == 0u64 {
+        return false
+    }
+    // Ensure parent directory exists.
+    let dir = parent_dir(path)
+    if !dir.is_empty() {
+        let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => return false }
+    }
+    let tmp_path = "$path.tmp"
+    let fd = snap_open_write_mac(tmp_path)
+    if fd < 0i32 {
+        return false
+    }
+
+    let n = tree.len()
+    let kids_len = tree.children.len()
+    let blob_len = tree.name_blob.len()
+    let root_bytes = std.bytes.of_str(root)
+    let magic_ver: u64 = (SNAP_MAGIC_0.to_u64())
+        | (SNAP_MAGIC_1.to_u64() << 8u64)
+        | (SNAP_MAGIC_2.to_u64() << 16u64)
+        | (SNAP_MAGIC_3.to_u64() << 24u64)
+        | (SNAP_VERSION.to_u64() << 32u64)
+
+    let hdr: Vec<u64> = [
+        magic_ver,
+        saved_unix_s.to_u64(),
+        n,
+        kids_len,
+        blob_len,
+        root_bytes.len(),
+        tree.errors,
+        tree.entry_errors,
+        tree.skipped_cloud_dirs,
+        tree.skipped_mount_points,
+        tree.non_utf8_names,
+        tree.scan_ns,
+    ]
+
+    let ok = MacFsSys.snap_write_u64(fd, hdr.view_of()) == 0i32
+    if ok && root_bytes.len() > 0u64 {
+        ok = MacFsSys.snap_write_u8(fd, root_bytes.view_of()) == 0i32
+    }
+    if ok { ok = MacFsSys.snap_write_u32(fd, tree.parents.view_of()) == 0i32 }
+    if ok { ok = MacFsSys.snap_write_u64(fd, tree.alloc.view_of()) == 0i32 }
+    if ok { ok = MacFsSys.snap_write_u64(fd, tree.logical.view_of()) == 0i32 }
+    if ok { ok = MacFsSys.snap_write_u32(fd, tree.n_files.view_of()) == 0i32 }
+    if ok { ok = MacFsSys.snap_write_u8(fd, tree.flags.view_of()) == 0i32 }
+    if ok {
+        let comp_u8 = Vec.with_capacity<u8>(n)
+        for i in 0u64..n {
+            comp_u8.push(if tree.complete[i] { 1u8 } else { 0u8 })
+        }
+        ok = MacFsSys.snap_write_u8(fd, comp_u8.view_of()) == 0i32
+    }
+    if ok { ok = MacFsSys.snap_write_u32(fd, tree.child_off.view_of()) == 0i32 }
+    if ok && kids_len > 0u64 { ok = MacFsSys.snap_write_u32(fd, tree.children.view_of()) == 0i32 }
+    if ok { ok = MacFsSys.snap_write_u32(fd, tree.name_off.view_of()) == 0i32 }
+    if ok && blob_len > 0u64 { ok = MacFsSys.snap_write_u8(fd, tree.name_blob.view_of()) == 0i32 }
+
+    if ok {
+        snap_commit_mac(fd, tmp_path, path)
+    } else {
+        snap_abort_mac(fd, tmp_path)
+        false
+    }
+}
+
+/// Load a cached snapshot if it exists, passes magic/version/bounds checks, and matches `expected_root`.
+pub fn load_snapshot(path: str, expected_root: str) -> Option<LoadedSnapshot> needs { MacFsSys } {
+    let fd = snap_open_read_mac(path)
+    if fd < 0i32 {
+        return .None
+    }
+    defer { let _ = MacFsSys.close_fd(fd) }
+
+    let hdr = Vec.filled<u64>(SNAP_HEADER_U64S, 0u64)
+    if MacFsSys.snap_read_u64(fd, mut hdr.items.slice_mut(0u64, SNAP_HEADER_U64S)) != 0i32 {
+        return .None
+    }
+    let want_magic: u64 = (SNAP_MAGIC_0.to_u64())
+        | (SNAP_MAGIC_1.to_u64() << 8u64)
+        | (SNAP_MAGIC_2.to_u64() << 16u64)
+        | (SNAP_MAGIC_3.to_u64() << 24u64)
+        | (SNAP_VERSION.to_u64() << 32u64)
+    if hdr[0u64] != want_magic {
+        return .None
+    }
+    let saved_unix_s = hdr[1u64].to_i64()
+    let n = hdr[2u64]
+    let kids_len = hdr[3u64]
+    let blob_len = hdr[4u64]
+    let root_len = hdr[5u64]
+    if n == 0u64 || n > SNAP_MAX_NODES || kids_len > n || blob_len > SNAP_MAX_BLOB || root_len == 0u64 || root_len > 4096u64 {
+        return .None
+    }
+
+    let root_buf = Vec.filled<u8>(root_len, 0u8)
+    if MacFsSys.snap_read_u8(fd, mut root_buf.items.slice_mut(0u64, root_len)) != 0i32 {
+        return .None
+    }
+    let got_root = lossy_utf8(root_buf.view_of())
+    if got_root != expected_root {
+        return .None
+    }
+
+    let parents = Vec.filled<u32>(n, 0u32)
+    let alloc = Vec.filled<u64>(n, 0u64)
+    let logical = Vec.filled<u64>(n, 0u64)
+    let n_files = Vec.filled<u32>(n, 0u32)
+    let flags = Vec.filled<u8>(n, 0u8)
+    let comp_u8 = Vec.filled<u8>(n, 0u8)
+    let child_off = Vec.filled<u32>(n + 1u64, 0u32)
+    let children = Vec.filled<u32>(kids_len, 0u32)
+    let name_off = Vec.filled<u32>(n + 1u64, 0u32)
+    let name_blob = Vec.filled<u8>(blob_len, 0u8)
+
+    if MacFsSys.snap_read_u32(fd, mut parents.items.slice_mut(0u64, n)) != 0i32 { return .None }
+    if MacFsSys.snap_read_u64(fd, mut alloc.items.slice_mut(0u64, n)) != 0i32 { return .None }
+    if MacFsSys.snap_read_u64(fd, mut logical.items.slice_mut(0u64, n)) != 0i32 { return .None }
+    if MacFsSys.snap_read_u32(fd, mut n_files.items.slice_mut(0u64, n)) != 0i32 { return .None }
+    if MacFsSys.snap_read_u8(fd, mut flags.items.slice_mut(0u64, n)) != 0i32 { return .None }
+    if MacFsSys.snap_read_u8(fd, mut comp_u8.items.slice_mut(0u64, n)) != 0i32 { return .None }
+    if MacFsSys.snap_read_u32(fd, mut child_off.items.slice_mut(0u64, n + 1u64)) != 0i32 { return .None }
+    if kids_len > 0u64 {
+        if MacFsSys.snap_read_u32(fd, mut children.items.slice_mut(0u64, kids_len)) != 0i32 { return .None }
+    }
+    if MacFsSys.snap_read_u32(fd, mut name_off.items.slice_mut(0u64, n + 1u64)) != 0i32 { return .None }
+    if blob_len > 0u64 {
+        if MacFsSys.snap_read_u8(fd, mut name_blob.items.slice_mut(0u64, blob_len)) != 0i32 { return .None }
+    }
+
+    // Minimal integrity guard on index arrays so UI never indexes out of bounds.
+    if child_off[n].to_u64() != kids_len || name_off[n].to_u64() != blob_len {
+        return .None
+    }
+
+    let complete = Vec.with_capacity<bool>(n)
+    for i in 0u64..n {
+        complete.push(comp_u8[i] != 0u8)
+    }
+
+    .Some(LoadedSnapshot {
+        tree: Tree {
+            parents
+            alloc
+            logical
+            n_files
+            flags
+            complete
+            child_off
+            children
+            name_off
+            name_blob
+            errors: hdr[6u64]
+            entry_errors: hdr[7u64]
+            skipped_cloud_dirs: hdr[8u64]
+            skipped_mount_points: hdr[9u64]
+            non_utf8_names: hdr[10u64]
+            cancelled: false
+            scan_ns: hdr[11u64]
+        }
+        saved_unix_s
+    })
+}

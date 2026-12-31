@@ -1,0 +1,699 @@
+namespace disktree
+
+@derive(Copy)
+pub struct Rgb {
+    pub r: f64
+    pub g: f64
+    pub b: f64
+}
+
+@derive(Copy)
+pub struct TMRect {
+    pub x0: f64
+    pub y0: f64
+    pub x1: f64
+    pub y1: f64
+    pub node: u64
+    pub is_dir: bool
+    pub is_free: bool
+}
+
+/// Directory title strip in logical points, rendered with native CoreText via ui.View.paint_text.
+pub struct TMLabel {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub reg_x: f32
+    pub reg_y: f32
+    pub reg_w: f32
+    pub reg_h: f32
+    pub node: u64
+    pub is_free: bool
+    pub name: str
+    pub size_text: str
+}
+
+pub struct TreemapScene {
+    /// Logical dimensions in points
+    pub pt_w: f64
+    pub pt_h: f64
+    /// Backing pixel dimensions
+    pub width: u64
+    pub height: u64
+    pub scale: f64
+    pub rgba: Vec<u8>
+    pub leaves: Vec<TMRect>
+    pub dirs: Vec<TMRect>
+    pub labels: Vec<TMLabel>
+}
+
+pub fn empty_treemap() -> TreemapScene {
+    TreemapScene {
+        pt_w: 0.0
+        pt_h: 0.0
+        width: 0u64
+        height: 0u64
+        scale: 1.0
+        rgba: []
+        leaves: []
+        dirs: []
+        labels: []
+    }
+}
+
+fn rgb_from_hex(hex: u32) -> Rgb {
+    Rgb {
+        r: ((hex >> 16u32) & 255u32).to_f64() / 255.0
+        g: ((hex >> 8u32) & 255u32).to_f64() / 255.0
+        b: (hex & 255u32).to_f64() / 255.0
+    }
+}
+
+/// WizTree/BlitzTree vivid per-extension color palette (sRGB triples for cushion shading).
+pub fn file_color(tree: engine.Tree, node: u64) -> Rgb {
+    let name = tree.name(node)
+    let b: [u8] = name
+    let n = b.len()
+    let dot: Option<u64> = .None
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        if b[i] == '.' {
+            if i > 0u64 {
+                dot = .Some(i + 1u64)
+            }
+            break
+        }
+    }
+    let ext = match dot {
+        .Some(pos) => std.text.ascii_lower_str(name[pos..n].clone())
+        .None => return rgb_from_hex(0xD1C2ADu32) // extensionless: warm neutral
+    }
+    match ext {
+        "mp4" | "mov" | "mkv" | "avi" | "webm" | "m4v" => rgb_from_hex(0xFA7F36u32) // video: orange
+        "jpg" | "jpeg" | "png" | "heic" | "gif" | "webp" | "tiff" | "raw" | "svg" | "icns" => rgb_from_hex(0xCB6FF5u32) // images: purple
+        "mp3" | "m4a" | "aac" | "wav" | "flac" | "aiff" => rgb_from_hex(0x4EE06Eu32) // audio: green
+        "zip" | "tar" | "gz" | "xz" | "7z" | "rar" | "dmg" | "pkg" | "ipa" | "xip" => rgb_from_hex(0xF7C143u32) // archives: amber
+        "dylib" | "so" | "framework" | "bin" | "exe" | "o" | "a" | "metallib" => rgb_from_hex(0x5E98F5u32) // binaries: blue
+        "swift" | "rs" | "blood" | "c" | "h" | "cpp" | "m" | "py" | "js" | "ts" | "tsx" | "jsx" | "go" | "java" | "rb" | "sh" | "json" | "yaml" | "toml" => rgb_from_hex(0x57DBBFu32) // code: teal
+        "pdf" | "doc" | "docx" | "txt" | "md" | "pages" | "key" | "ppt" | "pptx" | "xls" | "xlsx" | "csv" => rgb_from_hex(0x8EB6EBu32) // docs: slate
+        "sst" | "db" | "sqlite" | "sqlite3" | "wal" | "ldb" | "mdb" | "realm" => rgb_from_hex(0xEB7767u32) // databases: coral
+        "plist" | "log" | "cache" | "dat" | "tmp" => rgb_from_hex(0xCCB497u32) // logs/caches: tan
+        _ => {
+            let h: u32 = 2166136261u32
+            let eb: [u8] = ext
+            for k in 0u64..eb.len() {
+                h = (h ^ eb[k].to_u32()).wrapping_mul(16777619u32)
+            }
+            match h % 6u32 {
+                0u32 => rgb_from_hex(0x63C5DAu32)
+                1u32 => rgb_from_hex(0xA6D672u32)
+                2u32 => rgb_from_hex(0xF59FB3u32)
+                3u32 => rgb_from_hex(0xF0AD6Eu32)
+                4u32 => rgb_from_hex(0x9FA8FAu32)
+                _ => rgb_from_hex(0x86D9B2u32)
+            }
+        }
+    }
+}
+
+@derive(Copy)
+struct Surface {
+    ax2: f64
+    ax1: f64
+    ay2: f64
+    ay1: f64
+}
+
+fn zero_surface() -> Surface {
+    Surface { ax2: 0.0, ax1: 0.0, ay2: 0.0, ay1: 0.0 }
+}
+
+fn add_ridge(s: Surface, x0: f64, y0: f64, x1: f64, y1: f64, height: f64) -> Surface {
+    let wx = x1 - x0
+    let wy = y1 - y0
+    let ax2 = s.ax2
+    let ax1 = s.ax1
+    let ay2 = s.ay2
+    let ay1 = s.ay1
+    if wx > 0.0 {
+        let h4 = 4.0 * height / (wx * wx)
+        ax2 -= h4
+        ax1 += h4 * (x0 + x1)
+    }
+    if wy > 0.0 {
+        let h4 = 4.0 * height / (wy * wy)
+        ay2 -= h4
+        ay1 += h4 * (y0 + y1)
+    }
+    Surface { ax2, ax1, ay2, ay1 }
+}
+
+@derive(Copy)
+struct PaintOp {
+    x0: u32
+    y0: u32
+    x1: u32
+    y1: u32
+    shade_idx: u32
+    is_frame: bool
+    frame_thickness: u32
+    frame_factor: f64
+}
+
+@derive(Copy)
+struct ShadeSpec {
+    rgb: Rgb
+    surf: Surface
+}
+
+@derive(Copy)
+struct LayoutItem {
+    node: u64
+    is_free: bool
+    size: f64
+}
+
+@derive(Copy)
+struct PlacedItem {
+    node: u64
+    is_free: bool
+    x0: f64
+    y0: f64
+    x1: f64
+    y1: f64
+}
+
+fn worst_ratio(sum: f64, min_a: f64, max_a: f64, side: f64) -> f64 {
+    let s2 = sum * sum
+    let side2 = side * side
+    let a = side2 * max_a / s2
+    let b = s2 / (side2 * min_a)
+    if a > b { a } else { b }
+}
+
+fn squarify(items: [LayoutItem], rx0: f64, ry0: f64, rx1: f64, ry1: f64) -> Vec<PlacedItem> {
+    let out: Vec<PlacedItem> = []
+    if items.len() == 0u64 {
+        return out
+    }
+    let total: f64 = 0.0
+    for i in 0u64..items.len() {
+        total += items[i].size
+    }
+    if total <= 0.0 {
+        return out
+    }
+    let x = rx0
+    let y = ry0
+    let w = rx1 - rx0
+    let h = ry1 - ry0
+    if w < 1.0 || h < 1.0 {
+        return out
+    }
+    let scale = (w * h) / total
+    let i: u64 = 0u64
+    let n = items.len()
+    while i < n {
+        let side = if w < h { w } else { h }
+        if side < 1.0 { break }
+        let first_area = items[i].size * scale
+        if first_area < 0.25 { break }
+        let row_min = first_area
+        let row_max = first_area
+        let row_sum = first_area
+        let row_end = i + 1u64
+        let worst = worst_ratio(row_sum, row_min, row_max, side)
+        while row_end < n {
+            let a = items[row_end].size * scale
+            if a <= 0.0 { break }
+            let nmin = if a < row_min { a } else { row_min }
+            let nmax = if a > row_max { a } else { row_max }
+            let nw = worst_ratio(row_sum + a, nmin, nmax, side)
+            if nw > worst { break }
+            worst = nw
+            row_sum += a
+            row_min = nmin
+            row_max = nmax
+            row_end += 1u64
+        }
+        let thickness = row_sum / side
+        let offset: f64 = 0.0
+        for j in i..row_end {
+            let len = (items[j].size * scale) / thickness
+            if w < h {
+                out.push(PlacedItem {
+                    node: items[j].node
+                    is_free: items[j].is_free
+                    x0: x + offset
+                    y0: y
+                    x1: x + offset + len
+                    y1: y + thickness
+                })
+            } else {
+                out.push(PlacedItem {
+                    node: items[j].node
+                    is_free: items[j].is_free
+                    x0: x
+                    y0: y + offset
+                    x1: x + thickness
+                    y1: y + offset + len
+                })
+            }
+            offset += len
+        }
+        if w < h {
+            y += thickness
+            h -= thickness
+        } else {
+            x += thickness
+            w -= thickness
+        }
+        i = row_end
+        if w < 0.5 || h < 0.5 { break }
+    }
+    out
+}
+
+fn clamp_u32(v: f64, lo: u32, hi: u32) -> u32 {
+    if v <= lo.to_f64() {
+        lo
+    } else if v >= hi.to_f64() {
+        hi
+    } else {
+        v.to_u32()
+    }
+}
+
+fn layout_node(
+    tree: engine.Tree,
+    node: u64,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    ridge_h: f64,
+    surf: Surface,
+    depth: u32,
+    pw: u32,
+    ph: u32,
+    scale: f64,
+    show_free: bool,
+    free_bytes: u64,
+    mut ops: Vec<PaintOp>,
+    mut shades: Vec<ShadeSpec>,
+    mut leaves: Vec<TMRect>,
+    mut dirs: Vec<TMRect>,
+    mut labels: Vec<TMLabel>,
+) {
+    let w = x1 - x0
+    let h = y1 - y0
+    if w < 0.5 || h < 0.5 {
+        return
+    }
+    let s = if depth > 0u32 {
+        let min_dim = if w < h { w } else { h }
+        add_ridge(surf, x0, y0, x1, y1, ridge_h * min_dim)
+    } else {
+        surf
+    }
+    let ix0 = clamp_u32(x0, 0u32, pw)
+    let iy0 = clamp_u32(y0, 0u32, ph)
+    let ix1 = clamp_u32(x1 + 0.5, 0u32, pw)
+    let iy1 = clamp_u32(y1 + 0.5, 0u32, ph)
+    if ix1 <= ix0 || iy1 <= iy0 {
+        return
+    }
+
+    let ptx0 = x0 / scale
+    let pty0 = y0 / scale
+    let ptx1 = x1 / scale
+    let pty1 = y1 / scale
+
+    if !tree.is_dir(node) {
+        leaves.push(TMRect { x0: ptx0, y0: pty0, x1: ptx1, y1: pty1, node, is_dir: false, is_free: false })
+        let sidx = shades.len().to_u32()
+        shades.push(ShadeSpec { rgb: file_color(tree, node), surf: s })
+        ops.push(PaintOp { x0: ix0, y0: iy0, x1: ix1, y1: iy1, shade_idx: sidx, is_frame: false, frame_thickness: 0u32, frame_factor: 1.0 })
+        return
+    }
+
+    dirs.push(TMRect { x0: ptx0, y0: pty0, x1: ptx1, y1: pty1, node, is_dir: true, is_free: false })
+
+    // WizTree/BlitzTree-style framed header strip on sufficiently large directories.
+    let header_h = (18.5 * scale).round()
+    let headed = depth >= 1u32
+        && w >= 92.0 * scale
+        && h >= 58.0 * scale
+        && labels.len() < 180u64
+
+    let cx0 = x0
+    let cy0 = y0
+    let cx1 = x1
+    let cy1 = y1
+    let layout_node_id = node
+
+    if headed {
+        // Collapse pass-through single-dominant-child chains into "A ▸ B".
+        let strip_name = tree.name(node)
+        let guard_hops: u32 = 0u32
+        while guard_hops < 6u32 && tree.kid_count(layout_node_id) > 0u64 {
+            let first = tree.kid_at(layout_node_id, 0u64)
+            let parent_sz = std.num.max(tree.alloc[layout_node_id], 1u64).to_f64()
+            if tree.is_dir(first) && tree.alloc[first].to_f64() >= 0.99 * parent_sz {
+                let fnm = tree.name(first)
+                strip_name = "$strip_name ▸ $fnm"
+                layout_node_id = first
+                guard_hops += 1u32
+            } else {
+                break
+            }
+        }
+        // Flat dark frame background (#202026) under header strip and thin border.
+        let sidx = shades.len().to_u32()
+        shades.push(ShadeSpec { rgb: rgb_from_hex(0x202026u32), surf: zero_surface() })
+        ops.push(PaintOp { x0: ix0, y0: iy0, x1: ix1, y1: iy1, shade_idx: sidx, is_frame: false, frame_thickness: 0u32, frame_factor: 1.0 })
+
+        let pad_px = if scale >= 1.5 { 2.0 } else { 1.0 }
+        cx0 = x0 + pad_px
+        cy0 = y0 + header_h
+        cx1 = x1 - pad_px
+        cy1 = y1 - pad_px
+
+    let sz_txt = if (ptx1 - ptx0) > 185.0 {
+            engine.format_bytes(tree.alloc[node])
+        } else {
+            ""
+        }
+        labels.push(TMLabel {
+            x: ptx0.to_f32()
+            y: pty0.to_f32()
+            w: (ptx1 - ptx0).to_f32()
+            h: (header_h / scale).to_f32()
+            reg_x: ptx0.to_f32()
+            reg_y: pty0.to_f32()
+            reg_w: (ptx1 - ptx0).to_f32()
+            reg_h: (pty1 - pty0).to_f32()
+            node: layout_node_id
+            is_free: false
+            name: strip_name
+            size_text: sz_txt
+        })
+    } else {
+        let sidx = shades.len().to_u32()
+        shades.push(ShadeSpec { rgb: rgb_from_hex(0x9EA2AAu32), surf: s })
+        ops.push(PaintOp { x0: ix0, y0: iy0, x1: ix1, y1: iy1, shade_idx: sidx, is_frame: false, frame_thickness: 0u32, frame_factor: 1.0 })
+    }
+
+    let cw = cx1 - cx0
+    let ch = cy1 - cy0
+    if cw >= 3.0 && ch >= 3.0 && depth < 16u32 {
+        let start = tree.kid_start(layout_node_id)
+        let end = tree.kid_end(layout_node_id)
+        let items: Vec<LayoutItem> = []
+        for k in start..end {
+            let child = tree.children[k].to_u64()
+            let sz = tree.alloc[child]
+            if sz > 0u64 {
+                items.push(LayoutItem { node: child, is_free: false, size: sz.to_f64() })
+            }
+        }
+        if depth == 0u32 && show_free && free_bytes > 0u64 {
+            items.push(LayoutItem { node: 0u64, is_free: true, size: free_bytes.to_f64() })
+            items.sort_by { a, b =>
+                if a.size > b.size { .Less } else if a.size < b.size { .Greater } else { .Equal }
+            }
+        }
+        let placed = squarify(items.view_of(), cx0, cy0, cx1, cy1)
+        let next_h = if depth == 0u32 { ridge_h } else { ridge_h * 0.72 }
+        for i in 0u64..placed.len() {
+            let p = placed[i]
+            if p.is_free {
+                let fx0 = clamp_u32(p.x0, 0u32, pw)
+                let fy0 = clamp_u32(p.y0, 0u32, ph)
+                let fx1 = clamp_u32(p.x1 + 0.5, 0u32, pw)
+                let fy1 = clamp_u32(p.y1 + 0.5, 0u32, ph)
+                if fx1 > fx0 && fy1 > fy0 {
+                    let fptx0 = p.x0 / scale
+                    let fpty0 = p.y0 / scale
+                    let fptw = (p.x1 - p.x0) / scale
+                    let fpth = (p.y1 - p.y0) / scale
+                    leaves.push(TMRect { x0: fptx0, y0: fpty0, x1: fptx0 + fptw, y1: fpty0 + fpth, node: 0u64, is_dir: false, is_free: true })
+                    let fsidx = shades.len().to_u32()
+                    shades.push(ShadeSpec { rgb: rgb_from_hex(0x1C1C21u32), surf: zero_surface() })
+                    ops.push(PaintOp { x0: fx0, y0: fy0, x1: fx1, y1: fy1, shade_idx: fsidx, is_frame: false, frame_thickness: 0u32, frame_factor: 1.0 })
+                    if fptw >= 90.0 && fpth >= 28.0 {
+                        let fl = if fptw >= 160.0 { "Free space · ${engine.format_bytes(free_bytes)}" } else { "Free space" }
+                        labels.push(TMLabel {
+                            x: fptx0.to_f32() + 4.0
+                            y: fpty0.to_f32() + 4.0
+                            w: fptw.to_f32()
+                            h: 16.0
+                            reg_x: fptx0.to_f32()
+                            reg_y: fpty0.to_f32()
+                            reg_w: fptw.to_f32()
+                            reg_h: fpth.to_f32()
+                            node: 0u64
+                            is_free: true
+                            name: fl
+                            size_text: ""
+                        })
+                    }
+                }
+            } else {
+                layout_node(
+                    tree, p.node, p.x0, p.y0, p.x1, p.y1,
+                    next_h, s, depth + 1u32, pw, ph, scale, false, 0u64,
+                    mut ops, mut shades, mut leaves, mut dirs, mut labels,
+                )
+            }
+        }
+    }
+
+    if !headed {
+        let sc = if scale >= 1.5 { 2u32 } else { 1u32 }
+        if depth == 1u32 && (ix1 - ix0) > 6u32 && (iy1 - iy0) > 6u32 {
+            ops.push(PaintOp { x0: ix0, y0: iy0, x1: ix1, y1: iy1, shade_idx: 0u32, is_frame: true, frame_thickness: sc, frame_factor: 0.34 })
+        } else if depth == 2u32 && (ix1 - ix0) > 4u32 && (iy1 - iy0) > 4u32 {
+            ops.push(PaintOp { x0: ix0, y0: iy0, x1: ix1, y1: iy1, shade_idx: 0u32, is_frame: true, frame_thickness: 1u32, frame_factor: 0.48 })
+        } else if depth >= 3u32 && (ix1 - ix0) > 22u32 && (iy1 - iy0) > 22u32 {
+            ops.push(PaintOp { x0: ix0, y0: iy0, x1: ix1, y1: iy1, shade_idx: 0u32, is_frame: true, frame_thickness: 1u32, frame_factor: 0.60 })
+        }
+    }
+}
+
+fn clamp_u8(v: f64) -> u8 {
+    if v <= 0.0 { 0u8 }
+    else if v >= 255.0 { 255u8 }
+    else { v.to_u8() }
+}
+
+/// Render a BlitzTree-quality cushion-shaded treemap at native backing scale.
+pub fn render_treemap(
+    tree: engine.Tree,
+    root: u64,
+    pt_w: f64,
+    pt_h: f64,
+    scale: f64,
+    show_free: bool,
+    free_bytes: u64,
+) -> TreemapScene needs { std.tasks.Tasks } {
+    let sc = if scale < 1.0 { 1.0 } else if scale > 2.0 { 2.0 } else { scale }
+    let width = (pt_w * sc).round().to_u64()
+    let height = (pt_h * sc).round().to_u64()
+    if tree.is_empty() || width < 16u64 || height < 16u64 {
+        return empty_treemap()
+    }
+    let ops: Vec<PaintOp> = []
+    let shades: Vec<ShadeSpec> = []
+    let leaves: Vec<TMRect> = []
+    let dirs: Vec<TMRect> = []
+    let labels: Vec<TMLabel> = []
+    layout_node(
+        tree, root, 0.0, 0.0, width.to_f64(), height.to_f64(),
+        0.55, zero_surface(), 0u32, width.to_u32(), height.to_u32(), sc,
+        show_free && root == 0u64, free_bytes,
+        mut ops, mut shades, mut leaves, mut dirs, mut labels,
+    )
+
+    let rgba = Vec.filled<u8>(width * height * 4u64, 20u8)
+    let row_stride = width * 4u64
+    let ops_v = ops.view_of()
+    let shades_v = shades.view_of()
+    let chunk_rows: u64 = 16u64
+    let chunk_bytes = chunk_rows * row_stride
+
+    std.tasks.par_for_chunks_mut(mut rgba.items.slice_mut(0u64, rgba.len()), chunk_bytes) { chunk_ix, mut band =>
+        let y_start = chunk_ix * chunk_rows
+        let rows_in_band = band.len() / row_stride
+        let owner = Vec.filled<i32>(rows_in_band * width, -1i32)
+
+        for oi in 0u64..ops_v.len() {
+            let op = ops_v[oi]
+            if op.is_frame { continue }
+            let oy0 = op.y0.to_u64()
+            let oy1 = op.y1.to_u64()
+            if oy1 <= y_start || oy0 >= y_start + rows_in_band { continue }
+            let ly0 = if oy0 > y_start { oy0 - y_start } else { 0u64 }
+            let ly1 = std.num.min(oy1 - y_start, rows_in_band)
+            let ox0 = op.x0.to_u64()
+            let ox1 = std.num.min(op.x1.to_u64(), width)
+            let idx_i32 = oi.to_i32()
+            for ly in ly0..ly1 {
+                let row_off = ly * width
+                for x in ox0..ox1 {
+                    owner[row_off + x] = idx_i32
+                }
+            }
+        }
+
+        let lx: f64 = -0.408
+        let ly_l: f64 = -0.408
+        let lz: f64 = 0.816
+        let ambient: f64 = 0.38
+        let diffuse: f64 = 0.62
+
+        for ly in 0u64..rows_in_band {
+            let py = (y_start + ly).to_f64() + 0.5
+            let o_row = ly * width
+            let p_row = ly * row_stride
+            for x in 0u64..width {
+                let k = owner[o_row + x]
+                let p = p_row + x * 4u64
+                if k < 0i32 {
+                    band[p] = 20u8
+                    band[p + 1u64] = 20u8
+                    band[p + 2u64] = 24u8
+                    band[p + 3u64] = 255u8
+                } else {
+                    let sh = shades_v[ops_v[k.to_u64()].shade_idx.to_u64()]
+                    let lum: f64 = if sh.surf.ax2 == 0.0 && sh.surf.ay2 == 0.0 {
+                        1.0
+                    } else {
+                        let px = x.to_f64() + 0.5
+                        let nx = -(2.0 * sh.surf.ax2 * px + sh.surf.ax1)
+                        let ny = -(2.0 * sh.surf.ay2 * py + sh.surf.ay1)
+                        let denom = (nx * nx + ny * ny + 1.0).sqrt()
+                        let cos = (nx * lx + ny * ly_l + lz) / denom
+                        let cpos = if cos > 0.0 { cos } else { 0.0 }
+                        ambient + cpos * diffuse
+                    }
+                    band[p] = clamp_u8(sh.rgb.r * lum * 255.0)
+                    band[p + 1u64] = clamp_u8(sh.rgb.g * lum * 255.0)
+                    band[p + 2u64] = clamp_u8(sh.rgb.b * lum * 255.0)
+                    band[p + 3u64] = 255u8
+                }
+            }
+        }
+
+        // Separation grout frames.
+        for oi in 0u64..ops_v.len() {
+            let op = ops_v[oi]
+            if !op.is_frame { continue }
+            let oy0 = op.y0.to_u64()
+            let oy1 = op.y1.to_u64()
+            if oy1 <= y_start || oy0 >= y_start + rows_in_band { continue }
+            let ox0 = op.x0.to_u64()
+            let ox1 = std.num.min(op.x1.to_u64(), width)
+            let th = op.frame_thickness.to_u64()
+            let ff = op.frame_factor
+            let oi_i32 = oi.to_i32()
+            let ly0 = if oy0 > y_start { oy0 - y_start } else { 0u64 }
+            let ly1 = std.num.min(oy1 - y_start, rows_in_band)
+            for ly in ly0..ly1 {
+                let abs_y = y_start + ly
+                let is_horiz = (abs_y < oy0 + th) || (abs_y + th >= oy1)
+                let row_off = ly * width
+                let p_row = ly * row_stride
+                if is_horiz {
+                    for x in ox0..ox1 {
+                        if owner[row_off + x] < oi_i32 {
+                            let p = p_row + x * 4u64
+                            band[p] = clamp_u8(band[p].to_f64() * ff)
+                            band[p + 1u64] = clamp_u8(band[p + 1u64].to_f64() * ff)
+                            band[p + 2u64] = clamp_u8(band[p + 2u64].to_f64() * ff)
+                        }
+                    }
+                } else {
+                    for t in 0u64..th {
+                        let lx_p = ox0 + t
+                        if lx_p < ox1 && owner[row_off + lx_p] < oi_i32 {
+                            let p = p_row + lx_p * 4u64
+                            band[p] = clamp_u8(band[p].to_f64() * ff)
+                            band[p + 1u64] = clamp_u8(band[p + 1u64].to_f64() * ff)
+                            band[p + 2u64] = clamp_u8(band[p + 2u64].to_f64() * ff)
+                        }
+                        if ox1 > t {
+                            let rx_p = ox1 - 1u64 - t
+                            if rx_p >= ox0 && owner[row_off + rx_p] < oi_i32 {
+                                let p = p_row + rx_p * 4u64
+                                band[p] = clamp_u8(band[p].to_f64() * ff)
+                                band[p + 1u64] = clamp_u8(band[p + 1u64].to_f64() * ff)
+                                band[p + 2u64] = clamp_u8(band[p + 2u64].to_f64() * ff)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    TreemapScene { pt_w, pt_h, width, height, scale: sc, rgba, leaves, dirs, labels }
+}
+
+pub fn treemap_find_rect(scene: TreemapScene, node: u64) -> Option<TMRect> {
+    for i in 0u64..scene.dirs.len() {
+        if scene.dirs[i].node == node {
+            return .Some(scene.dirs[i])
+        }
+    }
+    for i in 0u64..scene.leaves.len() {
+        if !scene.leaves[i].is_free && scene.leaves[i].node == node {
+            return .Some(scene.leaves[i])
+        }
+    }
+    .None
+}
+
+/// Hit-test in logical points: title strips take priority over leaf files.
+pub fn treemap_hit(scene: TreemapScene, ptx: f64, pty: f64) -> Option<TMRect> {
+    let ln = scene.labels.len()
+    let li = ln
+    while li > 0u64 {
+        li -= 1u64
+        let lab = scene.labels[li]
+        if !lab.is_free && ptx >= lab.x.to_f64() && ptx < (lab.x + lab.w).to_f64()
+            && pty >= lab.y.to_f64() && pty < (lab.y + lab.h).to_f64()
+        {
+            return .Some(TMRect {
+                x0: lab.reg_x.to_f64()
+                y0: lab.reg_y.to_f64()
+                x1: (lab.reg_x + lab.reg_w).to_f64()
+                y1: (lab.reg_y + lab.reg_h).to_f64()
+                node: lab.node
+                is_dir: true
+                is_free: false
+            })
+        }
+    }
+    let n = scene.leaves.len()
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        let r = scene.leaves[i]
+        if ptx >= r.x0 && ptx < r.x1 && pty >= r.y0 && pty < r.y1 {
+            return .Some(r)
+        }
+    }
+    let dn = scene.dirs.len()
+    let j = dn
+    while j > 0u64 {
+        j -= 1u64
+        let r = scene.dirs[j]
+        if ptx >= r.x0 && ptx < r.x1 && pty >= r.y0 && pty < r.y1 {
+            return .Some(r)
+        }
+    }
+    .None
+}

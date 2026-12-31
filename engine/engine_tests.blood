@@ -1,0 +1,415 @@
+namespace engine
+
+test "scan temp dir and find cleanup candidates" {
+    provide { std.sys.Host, std.tasks.PoolTasks, MacFsSys } {
+        let td = std.r#test.TempDir.with_prefix("dt-scan-")?
+        defer { let _ = try { std.r#test.TempDir.close(move td)? } catch { std.sys.IoError { .. } => () } }
+        let root = td.path().clone()
+        std.sys.Fs.make_dir_all("$root/proj/node_modules")?
+        std.sys.Fs.make_dir_all("$root/rust_app/target")?
+        std.sys.Fs.make_dir_all("$root/swift_app/.build")?
+        std.sys.Fs.make_dir_all("$root/nested/empty")?
+        std.sys.write_text("$root/rust_app/Cargo.toml", "[package]\nname = \"x\"\n")?
+        std.sys.write_text("$root/swift_app/Package.swift", "// swift\n")?
+        std.sys.write_text("$root/proj/node_modules/big.bin", "0123456789abcdef0123456789abcdef")?
+        std.sys.write_text("$root/rust_app/target/app", "hello world!")?
+        std.sys.write_text("$root/swift_app/.build/out", "compiled bytes")?
+
+        let prog = new_progress()
+        let tree = scan_root(root, prog, 4u64)
+        assert !tree.cancelled
+        assert tree.len() >= 10u64
+        assert tree.alloc[0u64] > 0u64
+        assert tree.n_files[0u64] == 5u32
+
+        let cands = find_cleanup_candidates(tree, 0u64, root, [], 9999999999i64)
+        assert cands.len() >= 3u64
+        let has_nm = false
+        let has_rust = false
+        let has_swift = false
+        for i in 0u64..cands.len() {
+            match cands[i].kind {
+                .NodeModules => has_nm = true
+                .RustBuild => has_rust = true
+                .SwiftBuild => has_swift = true
+                _ => ()
+            }
+        }
+        assert has_nm
+        assert has_rust
+        assert has_swift
+    }
+}
+
+test "guard blocks protected paths and dangerous commands" {
+    provide { MacFsSys } {
+        let home = "/Users/tester"
+        assert guard_path_reason("/etc/passwd", home).is_some()
+        assert guard_path_reason("$home/Documents/notes", home).is_some()
+        assert guard_path_reason("$home/Documents/proj/node_modules", home).is_none()
+        assert guard_path_reason("$home/.ssh/id_rsa", home).is_some()
+        assert guard_path_reason("$home/Library/Caches", home).is_some()
+        assert guard_path_reason("$home/Library/Caches/com.apple.Safari", home).is_some()
+        assert guard_path_reason("$home/.cache/uv", home).is_none()
+        // Three-tier manual trash policy
+        assert classify_manual_trash("$home/.m2/repository/com/jy/doublewrite/dw-dblog-collector", "$home/") is .Allow
+        assert classify_manual_trash("/System/Volumes/Data$home/.m2/repository/foo", home) is .Allow
+        assert classify_manual_trash("$home/Documents/notes", home) is .Allow
+        assert classify_manual_trash("/private/var/tmp/bpk-yaml-m2.HiBFFb/repository/com", home) is .Allow
+        assert classify_manual_trash("/private/tmp/my-build", home) is .Allow
+        assert classify_manual_trash("$home/.ssh/id_rsa", home) is .Confirm(_)
+        assert classify_manual_trash("/Applications/Safari.app", home) is .Confirm(_)
+        assert classify_manual_trash("/opt/homebrew/Cellar/foo", home) is .Confirm(_)
+        assert classify_manual_trash("/private/var/tmp", home) is .Deny(_)
+        assert classify_manual_trash("/System/Library", home) is .Deny(_)
+        assert classify_manual_trash("$home/.Trash/old", home) is .Deny(_)
+        // AI cleanup guard remains strict
+        assert guard_path_reason("/Applications/Safari.app", home).is_some()
+        assert guard_path_reason("/private/var/tmp/bpk-yaml-m2.HiBFFb/repository/com", home).is_some()
+
+        assert guard_command_reason("uv cache clean").is_none()
+        assert guard_command_reason("npm cache clean --force").is_none()
+        assert guard_command_reason("rm -rf /").is_some()
+        assert guard_command_reason("uv cache clean; echo hi").is_some()
+        assert guard_command_reason("brew cleanup | cat").is_some()
+    }
+}
+
+test "format helpers and lossy utf8" {
+    assert format_bytes(512u64) == "512 B"
+    assert format_bytes(1500u64) == "1 KB"
+    assert format_bytes(12500000u64) == "12.5 MB"
+    assert format_bytes(2340000000u64) == "2.34 GB"
+    assert format_count(1234567u64) == "1,234,567"
+    let bad: Vec<u8> = [65u8, 255u8, 66u8]
+    assert lossy_utf8(bad.view_of()) == "A?B"
+}
+
+test "scan cancellation stops cleanly" {
+    provide { std.sys.Host, std.tasks.PoolTasks, MacFsSys } {
+        let td = std.r#test.TempDir.with_prefix("dt-cancel-")?
+        defer { let _ = try { std.r#test.TempDir.close(move td)? } catch { std.sys.IoError { .. } => () } }
+        let root = td.path().clone()
+        std.sys.Fs.make_dir_all("$root/a/b/c")?
+        std.sys.write_text("$root/a/b/c/file.txt", "data")?
+        let prog = new_progress()
+        prog.request_cancel()
+        let tree = scan_root(root, prog, 2u64)
+        assert tree.cancelled
+        assert tree.len() == 1u64
+    }
+}
+
+test "deferred hardlink dedup credits lexicographically first path" {
+    let t = empty_tree("/root")
+    t.parents.push(0u32)
+    t.alloc.push(4096u64)
+    t.logical.push(100u64)
+    t.flags.push(0u8)
+    t.complete.push(true)
+    t.name_blob.push('z')
+    t.name_off.push(t.name_blob.len().to_u32())
+
+    t.parents.push(0u32)
+    t.alloc.push(4096u64)
+    t.logical.push(100u64)
+    t.flags.push(0u8)
+    t.complete.push(true)
+    t.name_blob.push('a')
+    t.name_off.push(t.name_blob.len().to_u32())
+
+    let refs: Vec<HardlinkRef> = [
+        HardlinkRef { dev: 1u32, file_id: 99u64, node: 1u32 },
+        HardlinkRef { dev: 1u32, file_id: 99u64, node: 2u32 },
+    ]
+    dedup_hardlinks(mut t, mut refs)
+    finish_tree(mut t)
+    assert t.alloc[0u64] == 4096u64
+    assert t.alloc[1u64] == 0u64
+    assert t.alloc[2u64] == 4096u64
+    assert t.n_files[0u64] == 2u32
+}
+
+test "snapshot save and load round-trip preserves exact tree" {
+    provide { std.sys.Host, std.tasks.PoolTasks, MacFsSys } {
+        let td = std.r#test.TempDir.with_prefix("dt-snap-")?
+        defer { let _ = try { std.r#test.TempDir.close(move td)? } catch { std.sys.IoError { .. } => () } }
+        let root = td.path().clone()
+        std.sys.Fs.make_dir_all("$root/sub")?
+        std.sys.write_text("$root/sub/a.bin", "0123456789abcdef")?
+        std.sys.write_text("$root/b.txt", "hello")?
+
+        let tree = scan_root(root, new_progress(), 2u64)
+        let snap_path = snapshot_path_for_root(root, root)
+        let saved_ok = save_snapshot(snap_path, root, tree, 1798689000i64)
+        assert saved_ok
+
+        let loaded = load_snapshot(snap_path, root)
+        assert loaded.is_some()
+        if move loaded is .Some(ls) {
+            assert ls.saved_unix_s == 1798689000i64
+            assert ls.tree.len() == tree.len()
+            assert ls.tree.alloc[0u64] == tree.alloc[0u64]
+            assert ls.tree.logical[0u64] == tree.logical[0u64]
+            assert ls.tree.n_files[0u64] == tree.n_files[0u64]
+            assert ls.tree.children.len() == tree.children.len()
+            assert ls.tree.name_blob.len() == tree.name_blob.len()
+            assert ls.tree.name(0u64) == tree.name(0u64)
+            assert ls.tree.complete[0u64] == tree.complete[0u64]
+        }
+
+        // Wrong root must be rejected
+        assert load_snapshot(snap_path, "/different-root").is_none()
+        // Missing file must return None
+        assert load_snapshot("$root/does-not-exist.bin", root).is_none()
+    }
+}
+
+test "expanded dev cache rules catch editor, store, xcode, and maven while keeping Code/User safe" {
+    provide { std.sys.Host, std.tasks.PoolTasks, MacFsSys } {
+        let td = std.r#test.TempDir.with_prefix("dt-devrules-")?
+        defer { let _ = try { std.r#test.TempDir.close(move td)? } catch { std.sys.IoError { .. } => () } }
+        let root = td.path().clone()
+        std.sys.Fs.make_dir_all("$root/Library/Application Support/Code/CachedExtensionVSIXs")?
+        std.sys.Fs.make_dir_all("$root/Library/Application Support/Code/User")?
+        std.sys.Fs.make_dir_all("$root/Library/pnpm/store")?
+        std.sys.Fs.make_dir_all("$root/Library/Developer/Xcode/Archives")?
+        std.sys.Fs.make_dir_all("$root/go/pkg/mod")?
+        std.sys.Fs.make_dir_all("$root/.m2/repository")?
+        std.sys.write_text("$root/Library/Application Support/Code/CachedExtensionVSIXs/a.vsix", "vsix")?
+        std.sys.write_text("$root/Library/Application Support/Code/User/settings.json", "{}")?
+        std.sys.write_text("$root/Library/pnpm/store/pkg", "pnpm")?
+        std.sys.write_text("$root/Library/Developer/Xcode/Archives/app.xcarchive", "arch")?
+        std.sys.write_text("$root/go/pkg/mod/m", "mod")?
+        std.sys.write_text("$root/.m2/repository/r", "jar")?
+
+        let tree = scan_root(root, new_progress(), 2u64)
+        let cands = find_cleanup_candidates(tree, 0u64, root, [], 9999999999i64)
+        let has_editor = false
+        let has_store = false
+        let has_arch = false
+        let has_maven = false
+        let touched_user = false
+        for i in 0u64..cands.len() {
+            if cands[i].path.contains("/Code/User") { touched_user = true }
+            match cands[i].kind {
+                .EditorCache => has_editor = true
+                .PackageStore => has_store = true
+                .XcodeArchives => has_arch = true
+                .MavenRepo => has_maven = true
+                _ => ()
+            }
+        }
+        assert has_editor
+        assert has_store
+        assert has_arch
+        assert has_maven
+        assert !touched_user
+    }
+}
+
+test "undo history persists, prunes stale entries, and restores via NSFileManager" {
+    provide { std.sys.Host, MacFsSys } {
+        let td = std.r#test.TempDir.with_prefix("dt-undo-")?
+        defer { let _ = try { std.r#test.TempDir.close(move td)? } catch { std.sys.IoError { .. } => () } }
+        let home = td.path().clone()
+        std.sys.Fs.make_dir_all("$home/src")?
+        std.sys.write_text("$home/src/file.txt", "keep me safe")?
+
+        let trash_res = move_to_trash("$home/src/file.txt", home, "t1")
+        assert trash_res is .Ok(_)
+        let dest = match trash_res { .Ok(d) => d, .Err(_) => "" }
+        assert path_exists_mac(dest)
+        assert !path_exists_mac("$home/src/file.txt")
+
+        let hist: Vec<UndoEntry> = []
+        record_undo_entry(mut hist, home, 1798690000i64, 12u64, "file.txt", "$home/src/file.txt", dest)
+        record_undo_entry(mut hist, home, 1798690001i64, 99u64, "gone.txt", "$home/src/gone.txt", "$home/.Trash/nope-missing")
+
+        // Reload must auto-prune the missing entry and keep the valid one
+        let reloaded = load_undo_history(home)
+        assert reloaded.len() == 1u64
+        assert reloaded[0u64].label == "file.txt"
+
+        // Restore must put the exact file back at its original path
+        let rest = restore_undo_entry(mut reloaded, home, 0u64)
+        assert rest is .Ok(_)
+        assert path_exists_mac("$home/src/file.txt")
+        assert !path_exists_mac(dest)
+        assert reloaded.len() == 0u64
+    }
+}
+
+test "orphan residue scan flags unmatched app folders and ignores installed apps and apple items" {
+    provide { std.sys.Host, std.tasks.PoolTasks, MacFsSys } {
+        let td = std.r#test.TempDir.with_prefix("dt-orphan-")?
+        defer { let _ = try { std.r#test.TempDir.close(move td)? } catch { std.sys.IoError { .. } => () } }
+        let home = td.path().clone()
+        std.sys.Fs.make_dir_all("$home/Library/Application Support/OldRemovedApp")?
+        std.sys.Fs.make_dir_all("$home/Library/Application Support/InstalledApp")?
+        std.sys.Fs.make_dir_all("$home/Library/Caches/com.apple.Safari")?
+        std.sys.Fs.make_dir_all("$home/Library/Caches/com.deleted.zombie")?
+        std.sys.Fs.make_dir_all("$home/Library/Caches/go-build")?
+        std.sys.Fs.make_dir_all("$home/Library/Caches/rea")?
+        std.sys.Fs.make_dir_all("$home/Library/Application Support/Codex")?
+        std.sys.Fs.make_dir_all("$home/Library/Application Support/gflow-cli")?
+        std.sys.Fs.make_dir_all("$home/Library/Caches/java-analyzer")?
+        std.sys.write_text("$home/Library/Application Support/OldRemovedApp/data.bin", "0123456789")?
+        std.sys.write_text("$home/Library/Application Support/InstalledApp/data.bin", "0123456789")?
+        std.sys.write_text("$home/Library/Caches/com.apple.Safari/cache.bin", "0123456789")?
+        std.sys.write_text("$home/Library/Caches/com.deleted.zombie/z.bin", "0123456789")?
+        std.sys.write_text("$home/Library/Caches/go-build/b.bin", "0123456789")?
+        std.sys.write_text("$home/Library/Caches/rea/r.bin", "0123456789")?
+        std.sys.write_text("$home/Library/Application Support/Codex/c.bin", "0123456789")?
+        std.sys.write_text("$home/Library/Application Support/gflow-cli/g.bin", "0123456789")?
+        std.sys.write_text("$home/Library/Caches/java-analyzer/j.bin", "0123456789")?
+
+        let tree = scan_root(home, new_progress(), 2u64)
+        let tokens: Vec<str> = ["installedapp"]
+        let orphans = find_orphan_residue(tree, home, tokens.view_of(), 1u64)
+        let found_old = false
+        let found_zombie = false
+        let found_installed = false
+        let found_apple = false
+        let found_cli = false
+        for i in 0u64..orphans.len() {
+            if orphans[i].name == "OldRemovedApp" { found_old = true }
+            if orphans[i].name == "com.deleted.zombie" { found_zombie = true }
+            if orphans[i].name == "InstalledApp" { found_installed = true }
+            if orphans[i].name == "com.apple.Safari" { found_apple = true }
+            if orphans[i].name == "go-build"
+                || orphans[i].name == "rea"
+                || orphans[i].name == "Codex"
+                || orphans[i].name == "gflow-cli"
+                || orphans[i].name == "java-analyzer"
+            {
+                found_cli = true
+            }
+        }
+        assert found_old
+        assert found_zombie
+        assert !found_installed
+        assert !found_apple
+        assert !found_cli
+
+        // Sentinel helper matches trashed app name directly
+        let sent = find_residue_for_app(tree, home, "$home/.Trash/OldRemovedApp.app")
+        assert sent.len() == 1u64
+        assert sent[0u64].name == "OldRemovedApp"
+    }
+}
+
+test "protected whitelist persists, matches subpaths, filters lists, and removes cleanly" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("dt-prot-")?
+        defer { let _ = try { std.r#test.TempDir.close(move td)? } catch { std.sys.IoError { .. } => () } }
+        let home = td.path().clone()
+        let list: Vec<str> = []
+        assert add_protected_path(mut list, home, "$home/Library/Caches/Codex/")
+        assert !add_protected_path(mut list, home, "$home/Library/Caches/Codex") // dedup
+        assert list.len() == 1u64
+        assert is_path_protected(list.view_of(), "$home/Library/Caches/Codex")
+        assert is_path_protected(list.view_of(), "$home/Library/Caches/Codex/sub/file.bin")
+        assert !is_path_protected(list.view_of(), "$home/Library/Caches/Codex2")
+
+        let reloaded = load_protected_paths(home)
+        assert reloaded.len() == 1u64
+        assert is_path_protected(reloaded.view_of(), "$home/Library/Caches/Codex/a")
+
+        let orphs: Vec<OrphanItem> = [
+            OrphanItem { node: 1u64, path: "$home/Library/Caches/Codex", name: "Codex", location: "Caches", bytes: 100u64, reason: "x" },
+            OrphanItem { node: 2u64, path: "$home/Library/Caches/Other", name: "Other", location: "Caches", bytes: 100u64, reason: "x" },
+        ]
+        let filtered = filter_protected_orphans(orphs.view_of(), reloaded.view_of())
+        assert filtered.len() == 1u64
+        assert filtered[0u64].name == "Other"
+
+        assert remove_protected_path(mut reloaded, home, "$home/Library/Caches/Codex")
+        assert load_protected_paths(home).len() == 0u64
+    }
+}
+
+test "mark_deleted_path and replace_subtree_from update totals incrementally" {
+    provide { std.sys.Host, std.tasks.PoolTasks, MacFsSys } {
+        let td = std.r#test.TempDir.with_prefix("dt-inc-")?
+        defer { let _ = try { std.r#test.TempDir.close(move td)? } catch { std.sys.IoError { .. } => () } }
+        let root = td.path().clone()
+        std.sys.Fs.make_dir_all("$root/dirA")?
+        std.sys.Fs.make_dir_all("$root/dirB")?
+        std.sys.write_text("$root/dirA/a.bin", "0123456789abcdef")?
+        std.sys.write_text("$root/dirB/b.bin", "hello")?
+
+        let tree = scan_root(root, new_progress(), 2u64)
+        let orig_alloc = tree.alloc[0u64]
+        let orig_files = tree.n_files[0u64]
+        let a_nid = tree.find_node("$root/dirA") ?? 0u64
+        assert a_nid != 0u64
+        let a_alloc = tree.alloc[a_nid]
+        assert a_alloc > 0u64
+
+        // Mechanism 1: instant deduction
+        assert tree.mark_deleted_path("$root/dirA")
+        assert !tree.mark_deleted_path("$root/dirA") // second call is no-op
+        assert !tree.mark_deleted_path(root) // root cannot be deleted
+        assert tree.alloc[0u64] == orig_alloc - a_alloc
+        assert tree.n_files[0u64] == orig_files - 1u32
+        assert tree.find_node("$root/dirA").is_none()
+
+        // Mechanism 2: partial rescan + append merge
+        std.sys.write_text("$root/dirB/extra.bin", "more data here!!")?
+        let sub = scan_root("$root/dirB", new_progress(), 2u64)
+        let new_b_alloc = sub.alloc[0u64]
+        assert tree.replace_subtree_from("$root/dirB", sub)
+        let nb = tree.find_node("$root/dirB") ?? 0u64
+        assert nb != 0u64
+        assert tree.name(nb) == "dirB"
+        assert tree.alloc[nb] == new_b_alloc
+        assert tree.n_files[nb] == 2u32
+        assert tree.n_files[0u64] == 2u32
+        assert tree.find_node("$root/dirB/extra.bin").is_some()
+    }
+}
+
+test "history summarize calculates growth delta and pace forecast" {
+    let base: i64 = 1798600000i64
+    let samples: Vec<HistorySample> = [
+        HistorySample { ts_s: base, free_bytes: 100000000000u64, used_bytes: 400000000000u64 },
+        HistorySample { ts_s: base + 86400i64, free_bytes: 90000000000u64, used_bytes: 410000000000u64 },
+    ]
+    let sum = summarize_history(samples.view_of(), 0i32, base + 86400i64, 90000000000u64, 410000000000u64)
+    assert sum.delta_text.contains("10.00 GB")
+    assert sum.pace_text.contains("9 days")
+    assert sum.ts.len() == 2u64
+    assert sum.free_gbs.len() == 2u64
+}
+
+test "history 60-day retention and daily/weekly/monthly reports" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("dt-hist-")?
+        defer { let _ = try { std.r#test.TempDir.close(move td)? } catch { std.sys.IoError { .. } => () } }
+        let home = td.path().clone()
+        let now_s: i64 = 1798690000i64
+        let samples: Vec<HistorySample> = [
+            HistorySample { ts_s: now_s - 70i64 * 86400i64, free_bytes: 200000000000u64, used_bytes: 300000000000u64 },
+            HistorySample { ts_s: now_s - 45i64 * 86400i64, free_bytes: 160000000000u64, used_bytes: 340000000000u64 },
+            HistorySample { ts_s: now_s - 10i64 * 86400i64, free_bytes: 140000000000u64, used_bytes: 360000000000u64 },
+            HistorySample { ts_s: now_s - 1i64 * 86400i64, free_bytes: 125000000000u64, used_bytes: 375000000000u64 },
+            HistorySample { ts_s: now_s, free_bytes: 120000000000u64, used_bytes: 380000000000u64 },
+        ]
+        save_history(home, samples.view_of(), now_s)
+        let loaded = load_history(home)
+        // 70-day sample pruned, 45-day sample kept (60-day / 2-month retention!)
+        assert loaded.len() == 4u64
+
+        let rep_day = build_storage_report(loaded.view_of(), .Day, now_s, 120000000000u64, 380000000000u64)
+        assert rep_day.delta_used_bytes == 5000000000i64
+        assert rep_day.buckets.len() >= 3u64
+
+        let rep_week = build_storage_report(loaded.view_of(), .Week, now_s, 120000000000u64, 380000000000u64)
+        assert rep_week.buckets.len() >= 2u64
+
+        let rep_month = build_storage_report(loaded.view_of(), .Month, now_s, 120000000000u64, 380000000000u64)
+        assert rep_month.buckets.len() >= 2u64
+        assert rep_month.buckets.len() <= 3u64
+    }
+}

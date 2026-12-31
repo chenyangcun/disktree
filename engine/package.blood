@@ -1,0 +1,14 @@
+Package {
+    name: "engine"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: ["dt_mac_*"]
+        macos: Link {
+            c_sources: ["native/macos_scan.c", "native/macos_tray.m", "native/macos_watch.m"]
+            include_dirs: ["native"]
+            c_flags: ["-fobjc-arc"]
+            frameworks: ["AppKit", "CoreGraphics", "CoreServices"]
+            libs: ["objc"]
+        }
+    }
+}

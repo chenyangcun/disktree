@@ -1,0 +1,596 @@
+namespace engine
+
+pub const HISTORY_RETENTION_DAYS: i64 = 60i64
+
+@derive(Copy, Eq)
+pub enum ReportPeriod {
+    Day
+    Week
+    Month
+}
+
+pub struct ReportBucket {
+    pub label: str
+    pub free_bytes: u64
+    pub used_bytes: u64
+    pub delta_used_bytes: i64
+    pub sample_count: u64
+}
+
+pub struct StorageReport {
+    pub title: str
+    pub period_label: str
+    pub free_now: u64
+    pub used_now: u64
+    pub total_bytes: u64
+    pub delta_used_bytes: i64
+    pub low_free_bytes: u64
+    pub peak_free_bytes: u64
+    pub pace_text: str
+    pub warn_level: i32
+    pub sample_count: u64
+    pub buckets: Vec<ReportBucket>
+}
+
+pub struct HistorySample {
+    pub ts_s: i64
+    pub free_bytes: u64
+    pub used_bytes: u64
+}
+
+pub struct ChangedFolder {
+    pub name: str
+    pub path: str
+    pub subtitle: str
+    pub delta_bytes: i64
+}
+
+pub struct HistorySummary {
+    pub short_title: str
+    pub header_text: str
+    pub delta_text: str
+    pub pace_text: str
+    pub warn_level: i32
+    pub ts: Vec<i64>
+    pub free_gbs: Vec<f64>
+    pub total_gb: f64
+}
+
+pub fn history_path(home: str) -> str {
+    "$home/Library/Application Support/disktree/history.tsv"
+}
+
+pub fn baseline_path(home: str) -> str {
+    "$home/Library/Application Support/disktree/baseline-sizes.tsv"
+}
+
+fn parse_u64_dec(s: str) -> u64 {
+    let b: [u8] = s
+    let out: u64 = 0u64
+    for i in 0u64..b.len() {
+        let ch = b[i]
+        if ch >= '0' && ch <= '9' {
+            out = out * 10u64 + (ch - '0').to_u64()
+        } else {
+            break
+        }
+    }
+    out
+}
+
+fn parse_i64_dec(s: str) -> i64 {
+    if s.is_empty() { return 0i64 }
+    let b: [u8] = s
+    let neg = b[0u64] == '-'
+    let start = if neg { 1u64 } else { 0u64 }
+    let mag: u64 = 0u64
+    for i in start..b.len() {
+        let ch = b[i]
+        if ch >= '0' && ch <= '9' {
+            mag = mag * 10u64 + (ch - '0').to_u64()
+        } else {
+            break
+        }
+    }
+    if neg { 0i64 - mag.to_i64() } else { mag.to_i64() }
+}
+
+pub fn load_history(home: str) -> Vec<HistorySample> needs { std.sys.Fs } {
+    let out: Vec<HistorySample> = []
+    let p = history_path(home)
+    let raw = try { std.sys.Fs.read_text(p)? } catch { _ => return out }
+    let lines = raw.split("\n")
+    for i in 0u64..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() { continue }
+        let cols = line.split("\t")
+        if cols.len() < 3u64 { continue }
+        let ts = parse_i64_dec(cols[0u64])
+        let free = parse_u64_dec(cols[1u64])
+        let used = parse_u64_dec(cols[2u64])
+        if ts > 0i64 && (free > 0u64 || used > 0u64) {
+            out.push(HistorySample { ts_s: ts, free_bytes: free, used_bytes: used })
+        }
+    }
+    out
+}
+
+pub fn save_history(home: str, samples: [HistorySample], now_s: i64) needs { std.sys.Fs } {
+    let dir = "$home/Library/Application Support/disktree"
+    let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => return () }
+    let cutoff = now_s - HISTORY_RETENTION_DAYS * 86400i64
+    let buf = std.bytes.Bytes.new()
+    for i in 0u64..samples.len() {
+        let s = samples[i]
+        if s.ts_s >= cutoff {
+            buf.push_str("${s.ts_s}\t${s.free_bytes}\t${s.used_bytes}\n")
+        }
+    }
+    let _ = try { std.sys.write_text(history_path(home), buf.to_str() ?? "")? } catch { _ => () }
+}
+
+pub fn record_history_sample(mut samples: Vec<HistorySample>, home: str, ts_s: i64, free_bytes: u64, used_bytes: u64) needs { std.sys.Fs } {
+    if free_bytes == 0u64 && used_bytes == 0u64 {
+        return
+    }
+    let should_append = true
+    if samples.len() > 0u64 {
+        let last = samples[samples.len() - 1u64]
+        let dt = if ts_s > last.ts_s { ts_s - last.ts_s } else { 0i64 }
+        let df = if free_bytes > last.free_bytes { free_bytes - last.free_bytes } else { last.free_bytes - free_bytes }
+        if dt < 60i64 && df < 50000000u64 {
+            should_append = false
+        }
+    }
+    if should_append {
+        samples.push(HistorySample { ts_s, free_bytes, used_bytes })
+        save_history(home, samples.view_of(), ts_s)
+    }
+}
+
+pub fn format_short_gb(bytes: u64) -> str {
+    let gb = bytes.to_f64() / 1000000000.0
+    if gb >= 1000.0 {
+        let v = (gb / 100.0).to_u64()
+        "${v / 10u64}.${v % 10u64}T"
+    } else if gb >= 100.0 {
+        "${gb.to_u64()}G"
+    } else {
+        let v = (gb * 10.0).to_u64()
+        "${v / 10u64}.${v % 10u64}G"
+    }
+}
+
+pub fn format_signed_bytes(delta: i64) -> str {
+    if delta >= 0i64 {
+        "+${format_bytes(delta.to_u64())}"
+    } else {
+        "−${format_bytes((0i64 - delta).to_u64())}"
+    }
+}
+
+pub fn format_hhmm(unix_s: i64) -> str {
+    // Simple local-independent HH:MM fallback from unix seconds mod day (display-friendly)
+    let rem = if unix_s >= 0i64 { unix_s % 86400i64 } else { 0i64 }
+    let h = rem / 3600i64
+    let m = (rem % 3600i64) / 60i64
+    let hs = if h < 10i64 { "0$h" } else { "$h" }
+    let ms = if m < 10i64 { "0$m" } else { "$m" }
+    "$hs:$ms"
+}
+
+pub fn summarize_history(
+    samples: [HistorySample],
+    range_idx: i32,
+    now_s: i64,
+    free_now: u64,
+    used_now: u64,
+) -> HistorySummary {
+    let total = free_now + used_now
+    let total_gb = total.to_f64() / 1000000000.0
+    let free_gb = free_now.to_f64() / 1000000000.0
+    let free_pct = if total > 0u64 { free_gb * 100.0 / total_gb } else { 100.0 }
+    let warn: i32 = if free_now < 40000000000u64 || free_pct < 10.0 {
+        2i32
+    } else if free_now < 80000000000u64 || free_pct < 15.0 {
+        1i32
+    } else {
+        0i32
+    }
+
+    let window_s: i64 = match range_idx {
+        1i32 => 7i64 * 86400i64
+        2i32 => 30i64 * 86400i64
+        _ => 86400i64
+    }
+    let window_lbl = match range_idx {
+        1i32 => "7 d"
+        2i32 => "30 d"
+        _ => "24 h"
+    }
+    let cutoff = now_s - window_s
+    let ts: Vec<i64> = []
+    let fgb: Vec<f64> = []
+    let first_free: u64 = free_now
+    let first_ts: i64 = now_s
+    let have_first = false
+
+    for i in 0u64..samples.len() {
+        let s = samples[i]
+        if s.ts_s >= cutoff {
+            if !have_first {
+                first_free = s.free_bytes
+                first_ts = s.ts_s
+                have_first = true
+            }
+            ts.push(s.ts_s)
+            fgb.push(s.free_bytes.to_f64() / 1000000000.0)
+        }
+    }
+    if ts.len() == 0u64 || (now_s - ts[ts.len() - 1u64]) >= 15i64 {
+        ts.push(now_s)
+        fgb.push(free_gb)
+    }
+
+    // Positive delta means MORE space used (less free).
+    let delta_used: i64 = first_free.to_i64() - free_now.to_i64()
+    let delta_text = if !have_first || ts.len() <= 1u64 {
+        "Monitoring started · ${format_bytes(free_now)} available"
+    } else if delta_used > 1000000i64 {
+        "+${format_bytes(delta_used.to_u64())} in $window_lbl"
+    } else if delta_used < -1000000i64 {
+        "${format_bytes((0i64 - delta_used).to_u64())} freed in $window_lbl"
+    } else {
+        "Stable in $window_lbl"
+    }
+
+    let pace_text = "Watching disk usage periodically"
+    if have_first && now_s > first_ts + 300i64 && delta_used > 50000000i64 {
+        let elapsed_days = (now_s - first_ts).to_f64() / 86400.0
+        let per_day = delta_used.to_f64() / elapsed_days
+        if per_day > 100000000.0 {
+            let days = free_now.to_f64() / per_day
+            if days < 1.0 {
+                pace_text = "Full in less than 1 day at this pace"
+            } else if days <= 90.0 {
+                let d_int = (days + 0.5).to_u64()
+                pace_text = "Full in about $d_int days at this pace"
+            } else {
+                pace_text = "Plenty of free space at this pace"
+            }
+        }
+    } else if delta_used < -50000000i64 {
+        pace_text = "Free space is increasing"
+    }
+
+    HistorySummary {
+        short_title: format_short_gb(free_now)
+        header_text: "${format_bytes(free_now)} free of ${format_bytes(total)}"
+        delta_text
+        pace_text
+        warn_level: warn
+        ts
+        free_gbs: fgb
+        total_gb
+    }
+}
+
+struct DirSnapshotItem {
+    path: str
+    bytes: u64
+}
+
+fn collect_notable_dirs(t: Tree, dir: u64, depth: u32, mut out: Vec<DirSnapshotItem>) {
+    if depth > 4u32 || out.len() >= 450u64 {
+        return
+    }
+    let ks = t.kid_start(dir)
+    let ke = t.kid_end(dir)
+    for k in ks..ke {
+        let cid = t.children[k].to_u64()
+        if t.is_deleted(cid) || !t.is_dir(cid) { continue }
+        let sz = t.alloc[cid]
+        if sz < 20000000u64 { break } // children sorted descending
+        let nm = t.name(cid)
+        if nm == "System" || nm == "dev" || nm == "Volumes" { continue }
+        out.push(DirSnapshotItem { path: t.path(cid), bytes: sz })
+        if out.len() >= 450u64 { return }
+        if depth < 4u32 && sz >= 50000000u64 {
+            collect_notable_dirs(t, cid, depth + 1u32, mut out)
+        }
+    }
+}
+
+fn describe_folder_change(t: Tree, nid: u64) -> str {
+    let ks = t.kid_start(nid)
+    let ke = t.kid_end(nid)
+    for k in ks..ke {
+        let cid = t.children[k].to_u64()
+        if t.is_deleted(cid) || !t.is_dir(cid) { continue }
+        let nm = t.name(cid)
+        if nm == "node_modules" || nm == "Pods" || nm == ".venv" {
+            return "Mostly packages in $nm"
+        }
+        if nm == "target" || nm == "dist" || nm == ".build" || nm == ".next" || nm == "DerivedData" {
+            return "Mostly build files in $nm"
+        }
+        if nm == ".cache" || nm == "Caches" || nm == ".npm" || nm == ".gradle" || nm == ".m2" {
+            return "Mostly caches in $nm"
+        }
+    }
+    let p = parent_dir(t.path(nid))
+    let pl = last_component(p)
+    if pl.is_empty() { "Changed folder" } else { "Changed in $pl" }
+}
+
+/// Compare `tree` against the saved directory baseline, return `(baseline_ts_s, top_changes)`,
+/// and refresh the baseline file when older than 5 minutes (or missing).
+pub fn diff_and_update_baseline(home: str, tree: Tree, now_s: i64) -> (i64, Vec<ChangedFolder>) needs { std.sys.Fs } {
+    let bp = baseline_path(home)
+    let prev_ts: i64 = 0i64
+    let prev_paths: Vec<str> = []
+    let prev_bytes: Vec<u64> = []
+
+    let raw = try { std.sys.Fs.read_text(bp)? } catch { _ => "" }
+    if !raw.is_empty() {
+        let lines = raw.split("\n")
+        for i in 0u64..lines.len() {
+            let ln = lines[i].trim()
+            if ln.is_empty() { continue }
+            if ln.starts_with("#") {
+                prev_ts = parse_i64_dec(ln[1u64..ln.len()].clone())
+                continue
+            }
+            let cols = ln.split("\t")
+            if cols.len() >= 2u64 {
+                prev_bytes.push(parse_u64_dec(cols[0u64]))
+                prev_paths.push(cols[1u64].clone())
+            }
+        }
+    }
+
+    let cur_items: Vec<DirSnapshotItem> = []
+    collect_notable_dirs(tree, 0u64, 0u32, mut cur_items)
+
+    let changes: Vec<ChangedFolder> = []
+    if prev_ts > 0i64 && prev_paths.len() > 0u64 {
+        for i in 0u64..cur_items.len() {
+            let it = cur_items[i]
+            let found_prev: Option<u64> = .None
+            for j in 0u64..prev_paths.len() {
+                if prev_paths[j] == it.path {
+                    found_prev = .Some(prev_bytes[j])
+                    break
+                }
+            }
+            let old_b = found_prev ?? 0u64
+            let delta = it.bytes.to_i64() - old_b.to_i64()
+            if delta >= 1000000i64 {
+                let nm = last_component(it.path)
+                let sub = match tree.find_node(it.path) {
+                    .Some(nid) => describe_folder_change(tree, nid)
+                    .None => "Grew on disk"
+                }
+                changes.push(ChangedFolder { name: nm, path: it.path.clone(), subtitle: sub, delta_bytes: delta })
+            }
+        }
+        changes.sort_by { a, b =>
+            if a.delta_bytes > b.delta_bytes { .Less } else if a.delta_bytes < b.delta_bytes { .Greater } else { .Equal }
+        }
+        if changes.len() > 5u64 {
+            changes.truncate(5u64)
+        }
+    }
+
+    if prev_ts == 0i64 || (now_s - prev_ts) >= 300i64 {
+        let dir = "$home/Library/Application Support/disktree"
+        let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => return (prev_ts, changes) }
+        let buf = std.bytes.Bytes.new()
+        buf.push_str("#$now_s\n")
+        for i in 0u64..cur_items.len() {
+            buf.push_str("${cur_items[i].bytes}\t${cur_items[i].path}\n")
+        }
+        let _ = try { std.sys.write_text(bp, buf.to_str() ?? "")? } catch { _ => () }
+        if prev_ts == 0i64 {
+            prev_ts = now_s
+        }
+    }
+    (prev_ts, changes)
+}
+
+/// Convert Unix epoch seconds to (year, month 1..12, day 1..31) via civil-from-days algorithm.
+fn civil_from_unix_day(days: i64) -> (i64, i64, i64) {
+    let z = days + 719468i64
+    let era = if z >= 0i64 { z } else { z - 146096i64 } / 146097i64
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let yr = if m <= 2i64 { y + 1i64 } else { y }
+    (yr, m, d)
+}
+
+fn pad2(v: i64) -> str {
+    if v < 10i64 { "0$v" } else { "$v" }
+}
+
+fn format_mmdd(unix_s: i64) -> str {
+    let (_, m, d) = civil_from_unix_day(unix_s / 86400i64)
+    "${pad2(m)}-${pad2(d)}"
+}
+
+fn format_yyyymm(unix_s: i64) -> str {
+    let (y, m, _) = civil_from_unix_day(unix_s / 86400i64)
+    "$y-${pad2(m)}"
+}
+
+fn bucket_key_and_label(ts_s: i64, period: ReportPeriod, now_s: i64) -> (i64, str) {
+    match period {
+        .Day => {
+            let day = ts_s / 86400i64
+            (day, format_mmdd(ts_s))
+        }
+        .Week => {
+            let weeks_ago = if now_s > ts_s { (now_s - ts_s) / (7i64 * 86400i64) } else { 0i64 }
+            let end_ts = now_s - weeks_ago * 7i64 * 86400i64
+            let start_ts = end_ts - 6i64 * 86400i64
+            (0i64 - weeks_ago, "${format_mmdd(start_ts)}~${format_mmdd(end_ts)}")
+        }
+        .Month => {
+            let (y, m, _) = civil_from_unix_day(ts_s / 86400i64)
+            (y * 12i64 + m, format_yyyymm(ts_s))
+        }
+    }
+}
+
+/// Build an in-app Daily / Weekly / Monthly storage-change report over the 60-day history.
+pub fn build_storage_report(
+    samples: [HistorySample],
+    period: ReportPeriod,
+    now_s: i64,
+    free_now: u64,
+    used_now: u64,
+) -> StorageReport {
+    let range_idx: i32 = match period {
+        .Day => 0i32
+        .Week => 1i32
+        .Month => 2i32
+    }
+    let summary = summarize_history(samples, range_idx, now_s, free_now, used_now)
+    let cutoff = now_s - HISTORY_RETENTION_DAYS * 86400i64
+    let win_s: i64 = match period {
+        .Day => 86400i64
+        .Week => 7i64 * 86400i64
+        .Month => 30i64 * 86400i64
+    }
+    let win_cut = now_s - win_s
+
+    let keys: Vec<i64> = []
+    let labels: Vec<str> = []
+    let first_frees: Vec<u64> = []
+    let last_frees: Vec<u64> = []
+    let last_useds: Vec<u64> = []
+    let counts: Vec<u64> = []
+
+    let win_first_free: u64 = free_now
+    let have_win = false
+    let low_free: u64 = free_now
+    let peak_free: u64 = free_now
+    let total_samples: u64 = 0u64
+
+    for i in 0u64..samples.len() {
+        let s = samples[i]
+        if s.ts_s < cutoff { continue }
+        total_samples += 1u64
+        if s.free_bytes < low_free { low_free = s.free_bytes }
+        if s.free_bytes > peak_free { peak_free = s.free_bytes }
+        if s.ts_s >= win_cut && !have_win {
+            win_first_free = s.free_bytes
+            have_win = true
+        }
+        let (k, lbl) = bucket_key_and_label(s.ts_s, period, now_s)
+        let idx_opt: Option<u64> = .None
+        for j in 0u64..keys.len() {
+            if keys[j] == k {
+                idx_opt = .Some(j)
+                break
+            }
+        }
+        match idx_opt {
+            .Some(j) => {
+                last_frees[j] = s.free_bytes
+                last_useds[j] = s.used_bytes
+                counts[j] += 1u64
+            }
+            .None => {
+                keys.push(k)
+                labels.push(lbl)
+                first_frees.push(s.free_bytes)
+                last_frees.push(s.free_bytes)
+                last_useds.push(s.used_bytes)
+                counts.push(1u64)
+            }
+        }
+    }
+
+    // Ensure current live point is always represented in the newest bucket.
+    let (cur_k, cur_lbl) = bucket_key_and_label(now_s, period, now_s)
+    let cur_opt: Option<u64> = .None
+    for j in 0u64..keys.len() {
+        if keys[j] == cur_k {
+            cur_opt = .Some(j)
+            break
+        }
+    }
+    match cur_opt {
+        .Some(j) => {
+            last_frees[j] = free_now
+            last_useds[j] = used_now
+        }
+        .None => {
+            keys.push(cur_k)
+            labels.push(cur_lbl)
+            first_frees.push(free_now)
+            last_frees.push(free_now)
+            last_useds.push(used_now)
+            counts.push(1u64)
+        }
+    }
+
+    // Build newest-first buckets (capped for clean scannability).
+    let max_rows: u64 = match period {
+        .Day => 14u64
+        .Week => 9u64
+        .Month => 3u64
+    }
+    // Sort bucket indices descending by key
+    let order: Vec<u64> = []
+    for i in 0u64..keys.len() { order.push(i) }
+    order.sort_by { a, b =>
+        if keys[a] > keys[b] { .Less } else if keys[a] < keys[b] { .Greater } else { .Equal }
+    }
+    let buckets: Vec<ReportBucket> = []
+    let take_n = std.num.min(order.len(), max_rows)
+    for m in 0u64..take_n {
+        let j = order[m]
+        // Compare against previous period's end if available for smoother delta, else intra-bucket delta.
+        let prev_ref = if m + 1u64 < order.len() { last_frees[order[m + 1u64]] } else { first_frees[j] }
+        let delta_used = prev_ref.to_i64() - last_frees[j].to_i64()
+        buckets.push(ReportBucket {
+            label: labels[j].clone()
+            free_bytes: last_frees[j]
+            used_bytes: last_useds[j]
+            delta_used_bytes: delta_used
+            sample_count: counts[j]
+        })
+    }
+
+    let delta_win: i64 = if have_win { win_first_free.to_i64() - free_now.to_i64() } else { 0i64 }
+    let title = match period {
+        .Day => "日报 · Daily"
+        .Week => "周报 · Weekly"
+        .Month => "月报 · Monthly"
+    }
+    let period_lbl = match period {
+        .Day => "Last 24 hours"
+        .Week => "Last 7 days"
+        .Month => "Last 30 days"
+    }
+    StorageReport {
+        title
+        period_label: period_lbl
+        free_now
+        used_now
+        total_bytes: free_now + used_now
+        delta_used_bytes: delta_win
+        low_free_bytes: low_free
+        peak_free_bytes: peak_free
+        pace_text: summary.pace_text
+        warn_level: summary.warn_level
+        sample_count: total_samples
+        buckets
+    }
+}

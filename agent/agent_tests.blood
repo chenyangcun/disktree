@@ -1,0 +1,107 @@
+namespace agent
+
+test "parse default and custom ACP TOML config" {
+    let raw = """
+    [agent]
+    default = "agy"
+    timeout_secs = 90
+    auto_run = false
+
+    [cleanup]
+    min_bytes = 100000000
+    extra_dirs = ["dist", "coverage"]
+
+    [agents.agy]
+    model = "gemini-4-neon-medium"
+    effort = "low"
+
+    [agents.my_acp]
+    name = "My ACP Tool"
+    command = "my-acp-cli"
+    args = ["--stdio", "--read-only"]
+    """
+    let cfg = parse_config_toml(raw)?
+    assert cfg.default_agent == "agy"
+    assert cfg.timeout_secs == 90u64
+    assert !cfg.auto_run
+    assert cfg.min_cleanup_bytes == 100000000u64
+    assert cfg.extra_cleanup_dirs.len() == 2u64
+    assert cfg.agents.len() == 5u64
+    assert cfg.agents[4u64].id == "my_acp"
+    assert cfg.agents[4u64].command == "my-acp-cli"
+    assert cfg.agents[4u64].transport is .AcpStdio
+    let rendered = render_config_toml(cfg)
+    assert rendered.contains("default = \"agy\"")
+    assert rendered.contains("[agents.my_acp]")
+}
+
+test "partial plan parser streams across arbitrary chunk splits" {
+    let p = new_partial_parser()
+    let s1 = "{\"summary\":\"Clean 2 GB\",\"ite"
+    let s2 = "ms\":[{\"title\":\"uv cache\",\"detail\":\"Safe cache\",\"group\":\"safe\",\"bytes\":1000,\"paths\":[\"/a/b\"],\"action\":\"trash\",\"command\":\"\"},{\"title\":\"node_mod"
+    let s3 = "ules\",\"detail\":\"Reinstallable\",\"group\":\"safe\",\"bytes\":2000,\"paths\":[\"/c/node_modules\"],\"action\":\"trash\",\"command\":\"\"}]}"
+    let r1 = p.feed(s1)
+    assert r1.len() == 0u64
+    let r2 = p.feed(s2)
+    assert r2.len() == 1u64
+    assert r2[0u64].title == "uv cache"
+    let r3 = p.feed(s3)
+    assert r3.len() == 1u64
+    assert r3[0u64].title == "node_modules"
+}
+
+test "extract plan json handles markdown fences" {
+    let wrapped = """
+Here is the plan:
+```json
+{"summary":"Found 1 item","items":[{"title":"Cargo cache","detail":"Safe","group":"safe","bytes":500,"paths":["/Users/a/.cargo/registry/cache"],"action":"trash","command":""}]}
+```
+"""
+    let doc = match extract_plan_json(wrapped) {
+        .Ok(d) => d
+        .Err(e) => { dbg(e); assert false; return }
+    }
+    assert doc.summary == "Found 1 item"
+    assert doc.items.len() == 1u64
+    assert doc.items[0u64].title == "Cargo cache"
+}
+
+test "acp handshake and streaming updates" {
+    let st = new_acp_state()
+    let prof = default_config().agents[0u64].clone()
+    let s1 = acp_handle_line(mut st, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}", "/tmp", "go", prof)
+    assert s1.outgoing_lines.len() == 1u64
+    assert s1.outgoing_lines[0u64].contains("session/new")
+
+    let s2 = acp_handle_line(mut st, "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"sess-1\"}}", "/tmp", "go", prof)
+    assert s2.outgoing_lines.len() >= 2u64
+    assert s2.outgoing_lines[s2.outgoing_lines.len() - 1u64].contains("session/prompt")
+
+    let upd = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"{\\\"summary\\\":\\\"ok\\\",\\\"items\\\":[{\\\"title\\\":\\\"uv\\\",\\\"detail\\\":\\\"d\\\",\\\"group\\\":\\\"safe\\\",\\\"bytes\\\":42,\\\"paths\\\":[\\\"/x\\\"],\\\"action\\\":\\\"trash\\\",\\\"command\\\":\\\"\\\"}]}\"}}}}"
+    let s3 = acp_handle_line(mut st, upd, "/tmp", "go", prof)
+    let got_item = false
+    for i in 0u64..s3.events.len() {
+        match s3.events[i] {
+            .Item(it) => { if it.title == "uv" { got_item = true } }
+            _ => ()
+        }
+    }
+    assert got_item
+
+    let perm = "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"session/request_permission\",\"params\":{}}"
+    let sp = acp_handle_line(mut st, perm, "/tmp", "go", prof)
+    assert sp.outgoing_lines.len() == 1u64
+    assert sp.outgoing_lines[0u64].contains("cancelled")
+
+    let prompt_id = st.next_id - 1i64
+    let s4 = acp_handle_line(mut st, "{\"jsonrpc\":\"2.0\",\"id\":$prompt_id,\"result\":{\"stopReason\":\"end_turn\"}}", "/tmp", "go", prof)
+    assert s4.finished
+    let got_plan = false
+    for i in 0u64..s4.events.len() {
+        match s4.events[i] {
+            .Plan { summary, items } => { if summary == "ok" && items.len() == 1u64 { got_plan = true } }
+            _ => ()
+        }
+    }
+    assert got_plan
+}

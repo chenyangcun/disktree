@@ -1,0 +1,9 @@
+Package {
+    name: "agent"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "engine", source: .Path { path: "../engine" }, allow_ffi: true }
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "jsonrpc", source: .Blood }
+    ]
+}

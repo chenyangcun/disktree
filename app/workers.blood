@@ -1,0 +1,179 @@
+namespace disktree
+
+pub struct ScanJob {
+    pub root: str
+    pub save_path: str
+    pub save_unix_s: i64
+}
+
+pub enum ScanReq {
+    Full(ScanJob)
+    Partial { target_path: str }
+}
+
+pub enum ScanMsg {
+    Full(engine.Tree)
+    Partial { target_path: str, subtree: engine.Tree }
+}
+
+pub struct AgentJob {
+    pub profile: agent.AgentProfile
+    pub exe_path: str
+    pub prompt_text: str
+    pub work_dir: str
+    pub search_path: str
+    pub home: str
+    pub timeout_secs: u64
+}
+
+pub enum CleanupJob {
+    TrashCard { card_ix: u64, paths: Vec<str>, home: str, tag: str }
+    FinishTrash
+    DeleteCard { card_ix: u64, trashed_paths: Vec<str>, command: Option<str>, search_path: str, home: str }
+    FinishDelete { home: str, free_before: u64 }
+    TrashBatch { paths: Vec<str>, home: str, tag: str, rescan: bool }
+}
+
+pub enum CleanupEvent {
+    CardTrashed { card_ix: u64, trashed_paths: Vec<str>, error: Option<str> }
+    TrashStageDone
+    CardDeleted { card_ix: u64, error: Option<str> }
+    DeleteStageDone { reclaimed_bytes: u64, free_before: u64, free_after: u64, used_after: u64 }
+    BatchTrashed { moved_paths: Vec<str>, moved_dests: Vec<str>, moved_bytes: Vec<u64>, failed: u64, rescan: bool, note: str }
+}
+
+pub fn run_scan_worker(
+    req_ch: std.sync.Channel<ScanReq>,
+    res_sink: std.sync.Sink<ScanMsg>,
+    prog_s: std.sync.Shared<engine.ScanProgress>,
+) needs { engine.MacFsSys, std.tasks.Tasks, std.sys.Fs } {
+    while true {
+        let req = try { req_ch.recv()? } catch { std.sync.ChannelClosed => break }
+        match move req {
+            .Full(job) => {
+                prog_s.with { p =>
+                    p.files.store(0u64, .Relaxed)
+                    p.dirs.store(0u64, .Relaxed)
+                    p.bytes.store(0u64, .Relaxed)
+                    p.errors.store(0u64, .Relaxed)
+                    p.cancel.store(false, .Release)
+                    p.done.store(false, .Release)
+                }
+                let nw = engine.default_worker_count_mac()
+                let tree = prog_s.with { p => engine.scan_root(job.root, p, nw) }
+                if !tree.cancelled && !job.save_path.is_empty() {
+                    let _ = engine.save_snapshot(job.save_path, job.root, tree, job.save_unix_s)
+                }
+                let _ = res_sink.try_send(.Full(move tree))
+            }
+            .Partial { target_path } => {
+                let nw = engine.default_worker_count_mac()
+                let p_local = engine.new_progress()
+                let sub = engine.scan_root(target_path, p_local, nw)
+                if !sub.cancelled && sub.len() > 0u64 {
+                    let _ = res_sink.try_send(.Partial { target_path, subtree: move sub })
+                }
+            }
+        }
+    }
+}
+
+pub fn run_agent_worker(
+    req_ch: std.sync.Channel<AgentJob>,
+    ev_sink: std.sync.Sink<agent.AgentEvent>,
+    cancel_s: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Process, std.sys.Fs } {
+    while true {
+        let job = try { req_ch.recv()? } catch { std.sync.ChannelClosed => break }
+        cancel_s.with { a => a.store(false, .Release) }
+        cancel_s.with { a =>
+            agent.run_agent_session(
+                job.profile,
+                job.exe_path,
+                job.prompt_text,
+                job.work_dir,
+                job.search_path,
+                job.home,
+                job.timeout_secs,
+                a,
+                ev_sink,
+            )
+        }
+    }
+}
+
+/// Runs all Trash moves, parallel removefile(3) deletions, and tool cache commands
+/// completely off the UI main thread, streaming per-item completion back live.
+pub fn run_cleanup_worker(
+    req_ch: std.sync.Channel<CleanupJob>,
+    ev_sink: std.sync.Sink<CleanupEvent>,
+) needs { engine.MacFsSys, std.tasks.Tasks, std.sys.Process, std.sys.Fs } {
+    while true {
+        let job = try { req_ch.recv()? } catch { std.sync.ChannelClosed => break }
+        match move job {
+            .TrashCard { card_ix, paths, home, tag } => {
+                let trashed: Vec<str> = []
+                let err_opt: Option<str> = .None
+                for j in 0u64..paths.len() {
+                    match engine.move_to_trash(paths[j], home, tag) {
+                        .Ok(dest) => trashed.push(dest)
+                        .Err(e) => {
+                            if err_opt.is_none() {
+                                err_opt = .Some(e)
+                            }
+                        }
+                    }
+                }
+                let _ = ev_sink.try_send(.CardTrashed { card_ix, trashed_paths: trashed, error: err_opt })
+            }
+            .FinishTrash => {
+                let _ = ev_sink.try_send(.TrashStageDone)
+            }
+            .DeleteCard { card_ix, trashed_paths, command, search_path, home } => {
+                let err_opt: Option<str> = .None
+                if move command is .Some(cmd) {
+                    err_opt = engine.run_cleanup_command(cmd, search_path, home)
+                } else {
+                    let fails = engine.delete_trashed_parallel(trashed_paths.view_of())
+                    if fails.len() > 0u64 {
+                        err_opt = .Some("Could not remove ${fails.len()} item(s)")
+                    }
+                }
+                let _ = ev_sink.try_send(.CardDeleted { card_ix, error: err_opt })
+            }
+            .FinishDelete { home, free_before } => {
+                let after = engine.volume_free_bytes_mac(home)
+                let used_after = engine.volume_used_bytes_mac(home)
+                let reclaimed = if after > free_before { after - free_before } else { 0u64 }
+                let _ = ev_sink.try_send(.DeleteStageDone { reclaimed_bytes: reclaimed, free_before, free_after: after, used_after })
+            }
+            .TrashBatch { paths, home, tag, rescan } => {
+                let moved_paths: Vec<str> = []
+                let moved_dests: Vec<str> = []
+                let moved_bytes: Vec<u64> = []
+                let failed: u64 = 0u64
+                let last_err = ""
+                for i in 0u64..paths.len() {
+                    match engine.move_to_trash(paths[i], home, tag) {
+                        .Ok(dest) => {
+                            moved_paths.push(paths[i].clone())
+                            moved_dests.push(dest)
+                            moved_bytes.push(0u64)
+                        }
+                        .Err(e) => {
+                            failed += 1u64
+                            last_err = e
+                        }
+                    }
+                }
+                let moved = moved_paths.len()
+                let note = if failed > 0u64 {
+                    "Moved $moved, $failed failed ($last_err)"
+                } else {
+                    "Moved $moved item(s) to Trash"
+                }
+                let _ = ev_sink.try_send(.BatchTrashed { moved_paths, moved_dests, moved_bytes, failed, rescan, note })
+            }
+        }
+    }
+}

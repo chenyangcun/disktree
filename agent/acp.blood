@@ -1,0 +1,462 @@
+namespace agent
+
+pub enum AgentEvent {
+    Activity(str)
+    Item(PlanItemSpec)
+    Restart
+    Plan { summary: str, items: Vec<PlanItemSpec> }
+    Failed(str)
+}
+
+/// Internal protocol state machine shared by ACP stdio runner and unit tests.
+pub struct AcpSessionState {
+    pub phase: u8 // 0=init, 1=session_new, 2=prompting, 3=done
+    pub session_id: str
+    pub next_id: i64
+    pub accumulated_text: std.bytes.Bytes
+    pub parser: PartialPlanParser
+}
+
+pub fn new_acp_state() -> AcpSessionState {
+    AcpSessionState {
+        phase: 0u8
+        session_id: ""
+        next_id: 1i64
+        accumulated_text: std.bytes.Bytes.new()
+        parser: new_partial_parser()
+    }
+}
+
+pub struct AcpStepOutput {
+    pub events: Vec<AgentEvent>
+    pub outgoing_lines: Vec<str>
+    pub finished: bool
+}
+
+fn json_str(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str_with(mut b, s, std.json.PutStrOptions {})
+    b.to_str() ?? "\"\""
+}
+
+pub fn acp_init_request(id: i64) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{},\"clientInfo\":{\"name\":\"disktree\",\"title\":\"disktree\",\"version\":\"0.1.0\"}}}\n"
+}
+
+pub fn acp_session_new_request(id: i64, cwd: str) -> str {
+    let cwd_q = json_str(cwd)
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"session/new\",\"params\":{\"cwd\":$cwd_q,\"mcpServers\":[]}}\n"
+}
+
+pub fn acp_set_mode_request(id: i64, session_id: str, mode_id: str) -> str {
+    let sid = json_str(session_id)
+    let mid = json_str(mode_id)
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"session/set_mode\",\"params\":{\"sessionId\":$sid,\"modeId\":$mid}}\n"
+}
+
+pub fn acp_set_model_request(id: i64, session_id: str, model_id: str) -> str {
+    let sid = json_str(session_id)
+    let mid = json_str(model_id)
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"session/set_model\",\"params\":{\"sessionId\":$sid,\"modelId\":$mid}}\n"
+}
+
+pub fn acp_prompt_request(id: i64, session_id: str, prompt_text: str) -> str {
+    let sid = json_str(session_id)
+    let txt = json_str(prompt_text)
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"session/prompt\",\"params\":{\"sessionId\":$sid,\"prompt\":[{\"type\":\"text\",\"text\":$txt}]}}\n"
+}
+
+pub fn acp_cancel_notification(session_id: str) -> str {
+    let sid = json_str(session_id)
+    "{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":$sid}}\n"
+}
+
+pub fn acp_deny_permission_response(id_raw: i64) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}}\n"
+}
+
+fn cursor_opt_str(c: std.json.Cursor) -> Option<str> {
+    let r: Option<str> = try { .Some(c.as_str()?) } catch { std.json.Bad { .. } => .None }
+    r
+}
+
+fn cursor_opt_i64(c: std.json.Cursor) -> Option<i64> {
+    let r: Option<i64> = try { .Some(c.as_i64()?) } catch { std.json.Bad { .. } => .None }
+    r
+}
+
+fn cursor_field_str(c: std.json.Cursor, key: str) -> Option<str> {
+    let r: Option<str> = try { .Some(c.field(key)?.as_str()?) } catch { std.json.Bad { .. } => .None }
+    r
+}
+
+fn cursor_field_i64(c: std.json.Cursor, key: str) -> Option<i64> {
+    let r: Option<i64> = try { .Some(c.field(key)?.as_i64()?) } catch { std.json.Bad { .. } => .None }
+    r
+}
+
+/// Process one JSON-RPC line from an ACP stdio agent.
+/// Pure and testable offline without spawning a subprocess!
+pub fn acp_handle_line(
+    mut state: AcpSessionState,
+    line: str,
+    cwd: str,
+    prompt_text: str,
+    profile: AgentProfile,
+) -> AcpStepOutput {
+    let out = AcpStepOutput {
+        events: []
+        outgoing_lines: []
+        finished: false
+    }
+    let trimmed = line.trim()
+    if trimmed.is_empty() || !trimmed.starts_with("{") {
+        return out
+    }
+    let tb: [u8] = trimmed
+    let root = std.json.Cursor.new(tb)
+    let method_opt = cursor_field_str(root, "method")
+    let id_opt = cursor_field_i64(root, "id")
+
+    // Server -> client request (e.g. session/request_permission):
+    // For read-only planning safety, cancel/deny permission requests that could mutate state.
+    if method_opt is .Some(method) {
+        if id_opt is .Some(req_id) {
+            if method == "session/request_permission" {
+                out.outgoing_lines.push(acp_deny_permission_response(req_id))
+                out.events.push(.Activity("Denied permission request (read-only mode)"))
+            } else {
+                out.outgoing_lines.push("{\"jsonrpc\":\"2.0\",\"id\":$req_id,\"error\":{\"code\":-32601,\"message\":\"unsupported in read-only mode\"}}\n")
+            }
+            return out
+        }
+        // Notification: session/update
+        if method == "session/update" {
+            let update = try { root.field("params")?.field("update")? } catch { std.json.Bad { .. } => return out }
+            let kind = cursor_field_str(update, "sessionUpdate") ?? ""
+            match kind {
+                "agent_message_chunk" => {
+                    let chunk = try { update.field("content")?.field("text")?.as_str()? } catch { std.json.Bad { .. } => "" }
+                    if !chunk.is_empty() {
+                        if !state.parser.has_input && chunk.contains("{") {
+                            out.events.push(.Activity("Writing cleanup plan"))
+                        }
+                        state.accumulated_text.push_str(chunk)
+                        let fresh = state.parser.feed(chunk)
+                        for i in 0u64..fresh.len() {
+                            out.events.push(.Item(fresh[i].clone()))
+                        }
+                    }
+                }
+                "agent_thought_chunk" => {
+                    out.events.push(.Activity("Thinking"))
+                }
+                "tool_call" | "tool_call_update" => {
+                    let title = cursor_field_str(update, "title") ?? "Inspecting"
+                    out.events.push(.Activity(title))
+                }
+                _ => ()
+            }
+        }
+        return out
+    }
+
+    // Response to one of our JSON-RPC requests
+    let err_msg: Option<str> = try { .Some(root.field("error")?.field("message")?.as_str()?) } catch { std.json.Bad { .. } => .None }
+    if move err_msg is .Some(msg) {
+        out.events.push(.Failed(msg))
+        out.finished = true
+        return out
+    }
+
+    if state.phase == 0u8 && id_opt == .Some(1i64) {
+        state.phase = 1u8
+        state.next_id = 3i64
+        out.outgoing_lines.push(acp_session_new_request(2i64, cwd))
+        out.events.push(.Activity("Starting ACP session"))
+        return out
+    }
+    if state.phase == 1u8 && id_opt == .Some(2i64) {
+        let sid = try { root.field("result")?.field("sessionId")?.as_str()? } catch { std.json.Bad { .. } => "" }
+        if sid.is_empty() {
+            out.events.push(.Failed("ACP session/new returned no sessionId"))
+            out.finished = true
+            return out
+        }
+        state.session_id = sid.clone()
+        if profile.mode is .Some(m) {
+            if !m.is_empty() {
+                let mid = state.next_id
+                state.next_id += 1i64
+                out.outgoing_lines.push(acp_set_mode_request(mid, sid, m))
+            }
+        }
+        if profile.model is .Some(mdl) {
+            if !mdl.is_empty() {
+                let mod_id = state.next_id
+                state.next_id += 1i64
+                out.outgoing_lines.push(acp_set_model_request(mod_id, sid, mdl))
+            }
+        }
+        let pid = state.next_id
+        state.next_id += 1i64
+        state.phase = 2u8
+        out.outgoing_lines.push(acp_prompt_request(pid, sid, prompt_text))
+        out.events.push(.Activity("Analyzing scan with ${profile.name}"))
+        return out
+    }
+    if state.phase == 2u8 && id_opt == .Some(state.next_id - 1i64) {
+        state.phase = 3u8
+        let full_text = try { state.accumulated_text.to_str()? } catch { std.Malformed { .. } => "" }
+        match extract_plan_json(full_text) {
+            .Ok(doc) => out.events.push(.Plan { summary: doc.summary, items: doc.items })
+            .Err(msg) => out.events.push(.Failed(msg))
+        }
+        out.finished = true
+        return out
+    }
+    out
+}
+
+/// Process one JSON-RPC line from `codex app-server` (fallback since codex 0.180.0 has no `codex acp`).
+pub fn codex_handle_line(
+    mut state: AcpSessionState,
+    line: str,
+    cwd: str,
+    prompt_text: str,
+    profile: AgentProfile,
+) -> AcpStepOutput {
+    let out = AcpStepOutput {
+        events: []
+        outgoing_lines: []
+        finished: false
+    }
+    let trimmed = line.trim()
+    if trimmed.is_empty() || !trimmed.starts_with("{") {
+        return out
+    }
+    let tb: [u8] = trimmed
+    let root = std.json.Cursor.new(tb)
+    let method_opt = cursor_field_str(root, "method")
+    let id_opt = cursor_field_i64(root, "id")
+
+    if method_opt is .None {
+        let err_msg: Option<str> = try { .Some(root.field("error")?.field("message")?.as_str()?) } catch { std.json.Bad { .. } => .None }
+        if move err_msg is .Some(msg) {
+            out.events.push(.Failed(msg))
+            out.finished = true
+            return out
+        }
+        if id_opt == .Some(1i64) {
+            let cwd_q = json_str(cwd)
+            out.outgoing_lines.push("{\"method\":\"initialized\"}\n")
+            out.outgoing_lines.push("{\"id\":2,\"method\":\"thread/start\",\"params\":{\"cwd\":$cwd_q,\"sandbox\":\"read-only\",\"approvalPolicy\":\"never\",\"ephemeral\":true}}\n")
+            out.events.push(.Activity("Starting Codex read-only session"))
+        } else if id_opt == .Some(2i64) {
+            let tid = try { root.field("result")?.field("thread")?.field("id")?.as_str()? } catch { std.json.Bad { .. } => "" }
+            if tid.is_empty() {
+                out.events.push(.Failed("Codex thread/start returned no thread id"))
+                out.finished = true
+                return out
+            }
+            let tid_q = json_str(tid)
+            let p_q = json_str(prompt_text)
+            let effort = profile.effort ?? "low"
+            let ef_q = json_str(effort)
+            out.outgoing_lines.push("{\"id\":3,\"method\":\"turn/start\",\"params\":{\"threadId\":$tid_q,\"effort\":$ef_q,\"outputSchema\":$PLAN_SCHEMA_JSON,\"input\":[{\"type\":\"text\",\"text\":$p_q,\"text_elements\":[]}]}}\n")
+            out.events.push(.Activity("Analyzing scan with Codex"))
+        }
+        return out
+    }
+
+    match method_opt {
+        .Some("item/started") => {
+            let itype = try { root.field("params")?.field("item")?.field("type")?.as_str()? } catch { std.json.Bad { .. } => "" }
+            if itype == "reasoning" {
+                out.events.push(.Activity("Thinking"))
+            } else if itype == "commandExecution" {
+                out.events.push(.Activity("Inspecting folders"))
+            } else if itype == "agentMessage" {
+                state.parser.reset()
+                state.accumulated_text.clear()
+            }
+        }
+        .Some("item/agentMessage/delta") => {
+            let delta = try { root.field("params")?.field("delta")?.as_str()? } catch { std.json.Bad { .. } => "" }
+            if !delta.is_empty() {
+                if !state.parser.has_input && delta.contains("{") {
+                    out.events.push(.Activity("Writing cleanup plan"))
+                }
+                state.accumulated_text.push_str(delta)
+                let fresh = state.parser.feed(delta)
+                for i in 0u64..fresh.len() {
+                    out.events.push(.Item(fresh[i].clone()))
+                }
+            }
+        }
+        .Some("item/completed") => {
+            let itype = try { root.field("params")?.field("item")?.field("type")?.as_str()? } catch { std.json.Bad { .. } => "" }
+            if itype == "agentMessage" {
+                let text = try { root.field("params")?.field("item")?.field("text")?.as_str()? } catch { std.json.Bad { .. } => "" }
+                if !text.is_empty() {
+                    if extract_plan_json(text) is .Ok(doc) {
+                        out.events.push(.Plan { summary: doc.summary, items: doc.items })
+                    }
+                }
+            }
+        }
+        .Some("turn/completed") => {
+            let err_msg: Option<str> = try { .Some(root.field("params")?.field("turn")?.field("error")?.field("message")?.as_str()?) } catch { std.json.Bad { .. } => .None }
+            if move err_msg is .Some(msg) {
+                out.events.push(.Failed(msg))
+            }
+            out.finished = true
+        }
+        .Some("error") => {
+            let err_msg: Option<str> = try { .Some(root.field("params")?.field("error")?.field("message")?.as_str()?) } catch { std.json.Bad { .. } => .None }
+            let retry = try { root.field("params")?.field("willRetry")?.as_bool()? } catch { std.json.Bad { .. } => false }
+            if !retry {
+                if move err_msg is .Some(msg) {
+                    out.events.push(.Failed(msg))
+                    out.finished = true
+                }
+            }
+        }
+        _ => ()
+    }
+    out
+}
+
+/// Spawn an agent over stdio (ACP or Codex app-server) and stream AgentEvents to `events_ch`.
+pub fn run_agent_session(
+    profile: AgentProfile,
+    exe_path: str,
+    prompt_text: str,
+    work_dir: str,
+    search_path: str,
+    home: str,
+    timeout_secs: u64,
+    cancel: std.sync.Atomic<bool>,
+    events_sink: std.sync.Sink<AgentEvent>,
+) needs { std.sys.Process, std.sys.Fs } {
+    if !(std.sys.Fs.exists(work_dir) ?? false) {
+        let _ = try { std.sys.Fs.make_dir_all(work_dir)? } catch { std.sys.IoError { .. } => () }
+    }
+    let cmd = std.sys.Command {
+        program: exe_path.clone()
+        args: profile.args.clone()
+        cwd: work_dir.clone()
+        env: .Some(["PATH=$search_path", "HOME=$home"])
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 0u64
+    }
+    let child = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch {
+        std.sys.IoError { .. } => {
+            let _ = events_sink.try_send(.Failed("Failed to launch ${profile.name} ($exe_path)"))
+            return
+        }
+    }
+
+    let state = new_acp_state()
+    let init_line = match profile.transport {
+        .AcpStdio => acp_init_request(1i64)
+        .CodexAppServer => "{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"disktree\",\"title\":\"disktree\",\"version\":\"0.1.0\"}}}\n"
+    }
+    let _ = try { child.write_all(init_line)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.IoChild.abort(move child)
+            let _ = events_sink.try_send(.Failed("Failed to write initialize to ${profile.name}"))
+            return
+        }
+    }
+
+    let chunk = std.bytes.Bytes.new()
+    let line_buf = std.bytes.Bytes.new()
+    let stderr_buf = std.bytes.Bytes.new()
+    let started_ns = std.perf.now_ns()
+    let budget_ns = timeout_secs * 1000000000u64
+    let finished = false
+    let emitted_plan = false
+
+    while !finished {
+        if cancel.load(.Acquire) {
+            if profile.transport is .AcpStdio && !state.session_id.is_empty() {
+                let c = acp_cancel_notification(state.session_id)
+                let _ = try { child.write_all(c)? } catch { std.sys.IoError { .. } => () }
+            }
+            let _ = events_sink.try_send(.Failed("Cancelled"))
+            std.sys.IoChild.abort(move child)
+            return
+        }
+        if budget_ns > 0u64 && (std.perf.now_ns() - started_ns) > budget_ns {
+            let _ = events_sink.try_send(.Failed("${profile.name} timed out after ${timeout_secs}s"))
+            std.sys.IoChild.abort(move child)
+            return
+        }
+        chunk.clear()
+        let n = try { child.read_stdout_within(mut chunk, 150000000u64)? } catch {
+            std.sys.IoError { kind, .. } => {
+                match kind {
+                    .TimedOut => {
+                        let _ = try { child.read_stderr_within(mut stderr_buf, 1000000u64)? } catch { std.sys.IoError { .. } => 0u64 }
+                        continue
+                    }
+                    _ => break
+                }
+            }
+        }
+        if n == 0u64 {
+            break
+        }
+        let data = chunk.view_of()
+        for i in 0u64..data.len() {
+            let b = data[i]
+            if b == '\n' {
+                let line = try { line_buf.to_str()? } catch { std.Malformed { .. } => "" }
+                line_buf.clear()
+                let step = match profile.transport {
+                    .AcpStdio => acp_handle_line(mut state, line, work_dir, prompt_text, profile)
+                    .CodexAppServer => codex_handle_line(mut state, line, work_dir, prompt_text, profile)
+                }
+                for j in 0u64..step.outgoing_lines.len() {
+                    let msg_line = step.outgoing_lines[j].clone()
+                    let _ = try { child.write_all(msg_line)? } catch { std.sys.IoError { .. } => () }
+                }
+                for j in 0u64..step.events.len() {
+                    let ev = step.events[j].clone()
+                    if ev is .Plan { .. } {
+                        emitted_plan = true
+                    }
+                    let _ = events_sink.try_send(move ev)
+                }
+                if step.finished {
+                    finished = true
+                    break
+                }
+            } else {
+                line_buf.push_byte(b)
+            }
+        }
+    }
+
+    if !emitted_plan {
+        let full = try { state.accumulated_text.to_str()? } catch { std.Malformed { .. } => "" }
+        if !full.is_empty() {
+            if extract_plan_json(full) is .Ok(doc) {
+                emitted_plan = true
+                let _ = events_sink.try_send(.Plan { summary: doc.summary, items: doc.items })
+            }
+        }
+    }
+    if !finished && !emitted_plan {
+        let err_tail = try { stderr_buf.to_str()? } catch { std.Malformed { .. } => "" }
+        let msg = if err_tail.trim().is_empty() {
+            "${profile.name} closed without returning a plan"
+        } else {
+            err_tail.trim()
+        }
+        let _ = events_sink.try_send(.Failed(msg))
+    }
+    std.sys.IoChild.abort(move child)
+}

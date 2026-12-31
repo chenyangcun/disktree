@@ -1,0 +1,125 @@
+namespace engine
+
+fn protected_paths_file(home: str) -> str {
+    "$home/Library/Application Support/disktree/protected_paths.txt"
+}
+
+/// Load the user's persistent keep-whitelist of protected directories/files (one path per line).
+pub fn load_protected_paths(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let p = protected_paths_file(home)
+    let text = try { std.sys.Fs.read_text(p)? } catch { _ => return out }
+    let lines = text.split("\n")
+    for i in 0u64..lines.len() {
+        let ln = lines[i].trim()
+        if ln.is_empty() || ln.starts_with("#") { continue }
+        let norm = normalize_simple(expand_home(ln, home))
+        if norm.is_empty() { continue }
+        let dup = false
+        for j in 0u64..out.len() {
+            if out[j] == norm {
+                dup = true
+                break
+            }
+        }
+        if !dup {
+            out.push(norm)
+        }
+    }
+    out
+}
+
+pub fn save_protected_paths(home: str, paths: [str]) needs { std.sys.Fs } {
+    let dir = "$home/Library/Application Support/disktree"
+    let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => return () }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("# DiskTree user-protected paths (excluded from cleanup candidates, orphans, and AI plans)\n")
+    for i in 0u64..paths.len() {
+        buf.push_str("${paths[i]}\n")
+    }
+    let _ = try { std.sys.write_text(protected_paths_file(home), buf.to_str() ?? "")? } catch { _ => () }
+}
+
+/// True if `raw_path` matches a protected path exactly OR lives inside a protected directory.
+pub fn is_path_protected(list: [str], raw_path: str) -> bool {
+    if list.len() == 0u64 { return false }
+    let p = normalize_simple(raw_path)
+    for i in 0u64..list.len() {
+        let entry = list[i]
+        if p == entry {
+            return true
+        }
+        if entry != "/" && p.starts_with("$entry/") {
+            return true
+        }
+    }
+    false
+}
+
+/// Add a path to the user-protected whitelist and persist immediately. Returns true if newly added.
+pub fn add_protected_path(mut list: Vec<str>, home: str, raw_path: str) -> bool needs { std.sys.Fs } {
+    let p = normalize_simple(expand_home(raw_path, home))
+    if p.is_empty() || p == "/" { return false }
+    for i in 0u64..list.len() {
+        if list[i] == p {
+            return false
+        }
+    }
+    list.push(p)
+    save_protected_paths(home, list.view_of())
+    true
+}
+
+/// Remove a path from the user-protected whitelist and persist immediately. Returns true if removed.
+pub fn remove_protected_path(mut list: Vec<str>, home: str, raw_path: str) -> bool needs { std.sys.Fs } {
+    let p = normalize_simple(expand_home(raw_path, home))
+    for i in 0u64..list.len() {
+        if list[i] == p {
+            let _ = try { let _ = list.remove(i)?; true } catch { std.NotFound { .. } => false }
+            save_protected_paths(home, list.view_of())
+            return true
+        }
+    }
+    false
+}
+
+/// Filter out cleanup candidates that are inside the user-protected whitelist.
+pub fn filter_protected_candidates(cands: [CleanupCandidate], list: [str]) -> Vec<CleanupCandidate> {
+    let out: Vec<CleanupCandidate> = []
+    for i in 0u64..cands.len() {
+        let c = cands[i]
+        if !is_path_protected(list, c.path) {
+            out.push(CleanupCandidate {
+                node: c.node
+                path: c.path.clone()
+                display: c.display.clone()
+                kind: c.kind
+                reason: c.reason.clone()
+                bytes: c.bytes
+                complete: c.complete
+                blocked_reason: c.blocked_reason.clone()
+                recently_used: c.recently_used
+            })
+        }
+    }
+    out
+}
+
+/// Filter out orphan/residue entries that are inside the user-protected whitelist.
+pub fn filter_protected_orphans(orphans: [OrphanItem], list: [str]) -> Vec<OrphanItem> {
+    let out: Vec<OrphanItem> = []
+    for i in 0u64..orphans.len() {
+        let o = orphans[i]
+        if !is_path_protected(list, o.path) {
+            out.push(OrphanItem {
+                node: o.node
+                path: o.path.clone()
+                name: o.name.clone()
+                location: o.location.clone()
+                bytes: o.bytes
+                reason: o.reason.clone()
+            })
+        }
+    }
+    out
+}

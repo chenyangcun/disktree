@@ -1,0 +1,299 @@
+namespace agent
+
+@derive(Copy, Eq, Show)
+pub enum AgentTransport {
+    AcpStdio
+    CodexAppServer
+}
+
+pub fn transport_from_str(s: str) -> AgentTransport {
+    match s {
+        "codex_app_server" | "app_server" | "codex" => .CodexAppServer
+        _ => .AcpStdio
+    }
+}
+
+pub fn AgentTransport.as_str(t: AgentTransport) -> str {
+    match t {
+        .AcpStdio => "acp_stdio"
+        .CodexAppServer => "codex_app_server"
+    }
+}
+
+pub struct AgentProfile {
+    pub id: str
+    pub name: str
+    pub enabled: bool
+    pub transport: AgentTransport
+    pub command: str
+    pub args: Vec<str>
+    pub model: Option<str>
+    pub mode: Option<str>
+    pub effort: Option<str>
+}
+
+pub struct AppConfig {
+    pub default_agent: str
+    pub timeout_secs: u64
+    pub auto_run: bool
+    pub min_cleanup_bytes: u64
+    pub extra_cleanup_dirs: Vec<str>
+    pub agents: Vec<AgentProfile>
+}
+
+pub fn default_config() -> AppConfig {
+    AppConfig {
+        default_agent: "opencode"
+        timeout_secs: 120u64
+        auto_run: false
+        min_cleanup_bytes: engine.DEFAULT_MIN_CLEANUP_BYTES
+        extra_cleanup_dirs: []
+        agents: [
+            AgentProfile {
+                id: "opencode"
+                name: "OpenCode"
+                enabled: true
+                transport: .AcpStdio
+                command: "opencode"
+                args: ["acp"]
+                model: .None
+                mode: .Some("plan")
+                effort: .None
+            },
+            AgentProfile {
+                id: "agy"
+                name: "AGY"
+                enabled: true
+                transport: .AcpStdio
+                command: "agy"
+                args: ["acp", "--stdio", "--sandbox"]
+                model: .None
+                mode: .Some("plan")
+                effort: .Some("low")
+            },
+            AgentProfile {
+                id: "codex"
+                name: "Codex"
+                enabled: true
+                transport: .CodexAppServer
+                command: "codex"
+                args: ["app-server"]
+                model: .None
+                mode: .None
+                effort: .Some("low")
+            },
+            AgentProfile {
+                id: "claude"
+                name: "Claude (ACP)"
+                enabled: true
+                transport: .AcpStdio
+                command: "claude-code-acp"
+                args: []
+                model: .None
+                mode: .None
+                effort: .None
+            },
+        ]
+    }
+}
+
+pub fn config_path(home: str) -> str {
+    "$home/.config/disktree/config.toml"
+}
+
+fn find_agent_mut_index(agents: [AgentProfile], id: str) -> Option<u64> {
+    for i in 0u64..agents.len() {
+        if agents[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn value_str_vec(tbl: toml.Value, key: str) -> Option<Vec<str>> {
+    let arr = tbl.get_array(key)
+    if move arr is .Some(items) {
+        let out: Vec<str> = []
+        for i in 0u64..items.len() {
+            match items[i] {
+                .Str { v } => out.push(v.clone())
+                _ => ()
+            }
+        }
+        .Some(out)
+    } else {
+        .None
+    }
+}
+
+fn apply_agent_table(mut profile: AgentProfile, tbl: toml.Value) {
+    if tbl.get_str("name") is .Some(n) { profile.name = n }
+    if tbl.get_bool("enabled") is .Some(e) { profile.enabled = e }
+    if tbl.get_str("transport") is .Some(tr) { profile.transport = transport_from_str(tr) }
+    if tbl.get_str("command") is .Some(cmd) { profile.command = cmd }
+    if value_str_vec(tbl, "args") is .Some(a) { profile.args = a }
+    if tbl.get_str("model") is .Some(m) {
+        profile.model = if m.is_empty() { .None } else { .Some(m) }
+    }
+    if tbl.get_str("mode") is .Some(md) {
+        profile.mode = if md.is_empty() { .None } else { .Some(md) }
+    }
+    if tbl.get_str("effort") is .Some(ef) {
+        profile.effort = if ef.is_empty() { .None } else { .Some(ef) }
+    }
+}
+
+pub fn parse_config_toml(text: str) -> AppConfig fails { toml.Error } {
+    let cfg = default_config()
+    let doc = toml.parse(text)?
+
+    if doc.get_table("agent") is .Some(sec) {
+        if sec.get_str("default") is .Some(d) {
+            if !d.is_empty() { cfg.default_agent = d }
+        }
+        if sec.get_int("timeout_secs") is .Some(t) {
+            if t > 0i64 { cfg.timeout_secs = t.to_u64() }
+        }
+        if sec.get_bool("auto_run") is .Some(a) {
+            cfg.auto_run = a
+        }
+    }
+
+    if doc.get_table("cleanup") is .Some(csec) {
+        if csec.get_int("min_bytes") is .Some(mb) {
+            if mb >= 0i64 { cfg.min_cleanup_bytes = mb.to_u64() }
+        }
+        if value_str_vec(csec, "extra_dirs") is .Some(ed) {
+            cfg.extra_cleanup_dirs = ed
+        }
+    }
+
+    if doc.get_table("agents") is .Some(asec) {
+        match asec {
+            .Table { entries } => {
+                for ei in 0u64..entries.len() {
+                    let k = entries[ei].key.clone()
+                    let v = entries[ei].value.clone()
+                    match v {
+                        .Table { .. } => {
+                            let idx = find_agent_mut_index(cfg.agents.view_of(), k)
+                            match idx {
+                                .Some(i) => {
+                                    let p = cfg.agents[i].clone()
+                                    apply_agent_table(mut p, v)
+                                    try { let _ = Vec.replace(mut cfg.agents, i, move p)? } catch { NotFound => () }
+                                }
+                                .None => {
+                                    let custom = AgentProfile {
+                                        id: k.clone()
+                                        name: k.clone()
+                                        enabled: true
+                                        transport: .AcpStdio
+                                        command: k.clone()
+                                        args: []
+                                        model: .None
+                                        mode: .None
+                                        effort: .None
+                                    }
+                                    apply_agent_table(mut custom, v)
+                                    cfg.agents.push(move custom)
+                                }
+                            }
+                        }
+                        _ => ()
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    cfg
+}
+
+pub fn load_config(home: str) -> AppConfig needs { std.sys.Fs } {
+    let path = config_path(home)
+    if !(std.sys.Fs.exists(path) ?? false) {
+        return default_config()
+    }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return default_config()
+        std.Malformed { .. } => return default_config()
+    }
+    try { parse_config_toml(text)? } catch {
+        toml.Error { .. } => default_config()
+    }
+}
+
+pub fn render_config_toml(cfg: AppConfig) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("# disktree configuration (ACP-first multi-agent)\n\n")
+    out.push_str("[agent]\n")
+    out.push_str("default = ")
+    out.push_str(toml.format_toml_string(cfg.default_agent))
+    out.push_byte('\n')
+    out.push_str("timeout_secs = ${cfg.timeout_secs}\n")
+    out.push_str("auto_run = ${cfg.auto_run}\n\n")
+
+    out.push_str("[cleanup]\n")
+    out.push_str("min_bytes = ${cfg.min_cleanup_bytes}\n")
+    out.push_str("extra_dirs = [")
+    for i in 0u64..cfg.extra_cleanup_dirs.len() {
+        if i > 0u64 { out.push_str(", ") }
+        out.push_str(toml.format_toml_string(cfg.extra_cleanup_dirs[i]))
+    }
+    out.push_str("]\n")
+
+    for i in 0u64..cfg.agents.len() {
+        let a = cfg.agents[i].clone()
+        out.push_str("\n[agents.")
+        out.push_str(a.id)
+        out.push_str("]\n")
+        out.push_str("name = ")
+        out.push_str(toml.format_toml_string(a.name))
+        out.push_byte('\n')
+        out.push_str("enabled = ${a.enabled}\n")
+        out.push_str("transport = ")
+        out.push_str(toml.format_toml_string(a.transport.as_str()))
+        out.push_byte('\n')
+        out.push_str("command = ")
+        out.push_str(toml.format_toml_string(a.command))
+        out.push_byte('\n')
+        out.push_str("args = [")
+        for j in 0u64..a.args.len() {
+            if j > 0u64 { out.push_str(", ") }
+            out.push_str(toml.format_toml_string(a.args[j]))
+        }
+        out.push_str("]\n")
+        if a.model is .Some(m) {
+            out.push_str("model = ")
+            out.push_str(toml.format_toml_string(m))
+            out.push_byte('\n')
+        }
+        if a.mode is .Some(md) {
+            out.push_str("mode = ")
+            out.push_str(toml.format_toml_string(md))
+            out.push_byte('\n')
+        }
+        if a.effort is .Some(ef) {
+            out.push_str("effort = ")
+            out.push_str(toml.format_toml_string(ef))
+            out.push_byte('\n')
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn save_config(home: str, cfg: AppConfig) -> Result<(), str> needs { std.sys.Fs } {
+    let dir = "$home/.config/disktree"
+    if !(std.sys.Fs.exists(dir) ?? false) {
+        let _ = try { std.sys.Fs.make_dir_all(dir)? } catch {
+            std.sys.IoError { .. } => return .Err("Cannot create config directory")
+        }
+    }
+    let path = config_path(home)
+    let text = render_config_toml(cfg)
+    let _ = try { std.sys.write_text(path, text)? } catch {
+        std.sys.IoError { .. } => return .Err("Cannot write config file")
+    }
+    .Ok(())
+}

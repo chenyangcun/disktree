@@ -1,0 +1,568 @@
+namespace engine
+
+pub const RAW_BUF_SIZE: u64 = 262144u64
+pub const META_BUF_SIZE: u64 = 2097152u64
+pub const NAMES_BUF_SIZE: u64 = 2097152u64
+pub const OUT_BUF_SIZE: u64 = 524288u64
+pub const DEFAULT_WORKERS: u64 = 10u64
+
+pub struct ScanProgress {
+    pub files: std.sync.Atomic<u64>
+    pub dirs: std.sync.Atomic<u64>
+    pub bytes: std.sync.Atomic<u64>
+    pub errors: std.sync.Atomic<u64>
+    pub entry_errors: std.sync.Atomic<u64>
+    pub skipped_cloud_dirs: std.sync.Atomic<u64>
+    pub skipped_mount_points: std.sync.Atomic<u64>
+    pub non_utf8_names: std.sync.Atomic<u64>
+    pub cancel: std.sync.Atomic<bool>
+    pub done: std.sync.Atomic<bool>
+}
+
+pub fn new_progress() -> ScanProgress {
+    ScanProgress {
+        files: std.sync.Atomic.new(0u64)
+        dirs: std.sync.Atomic.new(0u64)
+        bytes: std.sync.Atomic.new(0u64)
+        errors: std.sync.Atomic.new(0u64)
+        entry_errors: std.sync.Atomic.new(0u64)
+        skipped_cloud_dirs: std.sync.Atomic.new(0u64)
+        skipped_mount_points: std.sync.Atomic.new(0u64)
+        non_utf8_names: std.sync.Atomic.new(0u64)
+        cancel: std.sync.Atomic.new(false)
+        done: std.sync.Atomic.new(false)
+    }
+}
+
+@derive(Copy, Eq)
+pub struct ProgressSnapshot {
+    pub files: u64
+    pub dirs: u64
+    pub bytes: u64
+    pub errors: u64
+    pub done: bool
+}
+
+pub fn ScanProgress.snapshot(p: ScanProgress) -> ProgressSnapshot {
+    ProgressSnapshot {
+        files: p.files.load(.Relaxed)
+        dirs: p.dirs.load(.Relaxed)
+        bytes: p.bytes.load(.Relaxed)
+        errors: p.errors.load(.Relaxed)
+        done: p.done.load(.Acquire)
+    }
+}
+
+pub fn ScanProgress.request_cancel(p: ScanProgress) {
+    p.cancel.store(true, .Release)
+}
+
+@derive(Copy)
+struct ParsedEntry {
+    name_end: u32
+    flags: u32
+    dev: u32
+    file_id: u64
+    logical: u64
+    alloc: u64
+}
+
+struct DirJob {
+    path: Vec<u8>
+    dir_idx: u32
+}
+
+struct ArenaState {
+    tree: Tree
+    hardlinks: Vec<HardlinkRef>
+}
+
+struct DirBatch {
+    dir_idx: u32
+    complete: bool
+    entries: Vec<ParsedEntry>
+    names: Vec<u8>
+}
+
+fn append_child_path(dir_path: [u8], name: [u8]) -> Vec<u8> {
+    let need_slash = dir_path.len() == 0u64 || dir_path[dir_path.len() - 1u64] != '/'
+    let cap = dir_path.len() + name.len() + (if need_slash { 1u64 } else { 0u64 })
+    let out = Vec.with_capacity<u8>(cap)
+    std.Vec.push_bytes(mut out, dir_path)
+    if need_slash {
+        out.push('/')
+    }
+    std.Vec.push_bytes(mut out, name)
+    out
+}
+
+/// Fast single-call C directory reader: populates flat 40-byte metadata records
+/// in `meta_buf` and contiguous UTF-8-checked name bytes in `name_buf`.
+/// Returns `(opened, complete, count, names_used)`.
+fn read_dir_split(
+    path: [u8],
+    mut raw_buf: Vec<u8>,
+    mut meta_buf: Vec<u8>,
+    mut name_buf: Vec<u8>,
+    progress: ScanProgress,
+) -> (bool, bool, u64, u64) needs { MacFsSys } {
+    let fd = open_dir_bytes(path)
+    if fd < 0i32 {
+        let _ = progress.errors.fetch_add(1u64, .Relaxed)
+        return (false, false, 0u64, 0u64)
+    }
+    defer { let _ = MacFsSys.close_fd(fd) }
+
+    let names_used: u64 = 0u64
+    let eerrs: u32 = 0u32
+    let more: u32 = 0u32
+    let count = MacFsSys.read_bulk_entries_split(
+        fd,
+        mut raw_buf.items.slice_mut(0u64, raw_buf.len()),
+        mut meta_buf.items.slice_mut(0u64, meta_buf.len()),
+        mut name_buf.items.slice_mut(0u64, name_buf.len()),
+        mut names_used,
+        mut eerrs,
+        mut more,
+    )
+    if count < 0i32 {
+        let _ = progress.errors.fetch_add(1u64, .Relaxed)
+        return (true, false, 0u64, 0u64)
+    }
+    let complete = eerrs == 0u32 && more == 0u32
+    if eerrs > 0u32 {
+        let _ = progress.entry_errors.fetch_add(eerrs.to_u64(), .Relaxed)
+        let _ = progress.errors.fetch_add(eerrs.to_u64(), .Relaxed)
+    }
+    (true, complete, count.to_u64(), names_used)
+}
+
+/// Scan `root` in parallel using macOS getattrlistbulk(2) with worker-local LIFO
+/// stacks, zero-alloc directory open, C-side UTF-8 check, bulk memcpy name packing,
+/// cooperative cancellation, and deferred lock-free hardlink deduplication.
+pub fn scan_root(root: str, progress: ScanProgress, worker_count: u64) -> Tree needs { MacFsSys, std.tasks.Tasks } {
+    let t0 = std.perf.now_ns()
+    let tree = empty_tree(root)
+    let root_bytes = std.bytes.of_str(root)
+
+    if is_dataless_mac(root) {
+        let _ = progress.skipped_cloud_dirs.fetch_add(1u64, .Relaxed)
+        tree.complete[0u64] = false
+        tree.errors = progress.errors.load(.Relaxed)
+        tree.skipped_cloud_dirs = 1u64
+        tree.scan_ns = std.perf.now_ns() - t0
+        progress.done.store(true, .Release)
+        return tree
+    }
+
+    let arena = std.sync.Mutex.new(ArenaState {
+        tree: move tree
+        hardlinks: []
+    })
+    let jobs = std.sync.Channel.new<DirJob>(0u64)
+    let inflight = std.sync.Atomic.new(1u64)
+    let idle = std.sync.Atomic.new(0u64)
+    let _ = jobs.try_send(DirJob { path: move root_bytes, dir_idx: 0u32 })
+
+    let n_workers = std.num.clamp(worker_count, 1u64, 16u64)
+    let _worker_done = std.tasks.for_n_bounded(n_workers, n_workers) { _w =>
+        let _ = MacFsSys.set_qos_user_initiated()
+        let raw_buf = Vec.filled<u8>(RAW_BUF_SIZE, 0u8)
+        let meta_buf = Vec.filled<u8>(META_BUF_SIZE, 0u8)
+        let name_buf = Vec.filled<u8>(NAMES_BUF_SIZE, 0u8)
+        let local: Vec<DirJob> = Vec.with_capacity<DirJob>(64u64)
+
+        while true {
+            let job: DirJob = if local.len() > 0u64 {
+                try { local.pop()? } catch { std.NotFound => break }
+            } else {
+                match jobs.try_recv() {
+                    .Ok(j) => j
+                    .Err(.Empty) => {
+                        let _ = idle.fetch_add(1u64, .AcqRel)
+                        let got = try { jobs.recv()? } catch { std.sync.ChannelClosed => {
+                            let _ = idle.fetch_sub(1u64, .Relaxed)
+                            break
+                        } }
+                        let _ = idle.fetch_sub(1u64, .Relaxed)
+                        got
+                    }
+                    .Err(.Closed) => break
+                }
+            }
+
+            if progress.cancel.load(.Acquire) {
+                if inflight.fetch_sub(1u64, .AcqRel) == 1u64 {
+                    jobs.close()
+                }
+                continue
+            }
+
+            let (opened, complete, n_entries, names_used) = read_dir_split(
+                job.path.view_of(),
+                mut raw_buf,
+                mut meta_buf,
+                mut name_buf,
+                progress,
+            )
+            if !opened {
+                arena.with { mut st =>
+                    st.tree.complete[job.dir_idx.to_u64()] = false
+                }
+                if inflight.fetch_sub(1u64, .AcqRel) == 1u64 {
+                    jobs.close()
+                }
+                continue
+            }
+            if n_entries == 0u64 {
+                if !complete {
+                    arena.with { mut st =>
+                        st.tree.complete[job.dir_idx.to_u64()] = false
+                    }
+                }
+                if inflight.fetch_sub(1u64, .AcqRel) == 1u64 {
+                    jobs.close()
+                }
+                continue
+            }
+
+            let mview = meta_buf.view_of()
+            let n_files: u64 = 0u64
+            let n_dirs: u64 = 0u64
+            let n_bytes: u64 = 0u64
+            let n_cloud: u64 = 0u64
+            let n_mounts: u64 = 0u64
+            let n_non_utf8: u64 = 0u64
+            let child_count: u64 = 0u64
+
+            for i in 0u64..n_entries {
+                let moff = i * SPLIT_META_BYTES
+                let flags = read_u32_le(mview, moff + 4u64)
+                let alloc = read_u64_le(mview, moff + 24u64)
+                if (flags & ENT_INVALID) != 0u32 {
+                    n_non_utf8 += 1u64
+                }
+                if (flags & ENT_IS_DIR) != 0u32 {
+                    n_dirs += 1u64
+                    if (flags & ENT_MOUNTPOINT) != 0u32 {
+                        n_mounts += 1u64
+                    } else if (flags & ENT_DATALESS) != 0u32 {
+                        n_cloud += 1u64
+                    } else {
+                        child_count += 1u64
+                    }
+                } else {
+                    n_files += 1u64
+                    n_bytes += alloc
+                }
+            }
+
+            let _ = progress.files.fetch_add(n_files, .Relaxed)
+            let _ = progress.dirs.fetch_add(n_dirs, .Relaxed)
+            let _ = progress.bytes.fetch_add(n_bytes, .Relaxed)
+            if n_cloud > 0u64 {
+                let _ = progress.skipped_cloud_dirs.fetch_add(n_cloud, .Relaxed)
+            }
+            if n_mounts > 0u64 {
+                let _ = progress.skipped_mount_points.fetch_add(n_mounts, .Relaxed)
+            }
+            if n_non_utf8 > 0u64 {
+                let _ = progress.non_utf8_names.fetch_add(n_non_utf8, .Relaxed)
+            }
+
+            // Single short lock: bulk memcpy name slice + direct metadata append.
+            let base: u32 = 0u32
+            let nslice = name_buf.view_of()[0u64..names_used]
+            arena.with { mut st =>
+                let dir_i = job.dir_idx.to_u64()
+                st.tree.complete[dir_i] = complete
+                base = st.tree.parents.len().to_u32()
+                let blob_base = st.tree.name_blob.len().to_u32()
+                st.tree.parents.reserve(n_entries)
+                st.tree.alloc.reserve(n_entries)
+                st.tree.logical.reserve(n_entries)
+                st.tree.flags.reserve(n_entries)
+                st.tree.complete.reserve(n_entries)
+                st.tree.name_off.reserve(n_entries)
+                for i in 0u64..n_entries {
+                    let moff = i * SPLIT_META_BYTES
+                    let dev = read_u32_le(mview, moff)
+                    let flags = read_u32_le(mview, moff + 4u64)
+                    let file_id = read_u64_le(mview, moff + 8u64)
+                    let logical = read_u64_le(mview, moff + 16u64)
+                    let alloc = read_u64_le(mview, moff + 24u64)
+                    let name_end = read_u32_le(mview, moff + 32u64)
+                    let is_dir = (flags & ENT_IS_DIR) != 0u32
+                    let dataless = (flags & ENT_DATALESS) != 0u32
+                    let mount_pt = (flags & ENT_MOUNTPOINT) != 0u32
+                    let hardlink = (flags & ENT_HARDLINK) != 0u32
+                    let bad_utf8 = (flags & ENT_INVALID) != 0u32
+                    let f: u8 = 0u8
+                    if is_dir { f = f | FLAG_IS_DIR }
+                    if dataless { f = f | FLAG_DATALESS }
+                    if mount_pt { f = f | FLAG_MOUNTPOINT }
+                    if bad_utf8 { f = f | FLAG_INVALID_UTF8 }
+                    st.tree.parents.push(job.dir_idx)
+                    st.tree.alloc.push(alloc)
+                    st.tree.logical.push(logical)
+                    st.tree.flags.push(f)
+                    let desc = is_dir && !dataless && !mount_pt
+                    st.tree.complete.push(!is_dir || desc)
+                    st.tree.name_off.push(blob_base + name_end)
+                    if !is_dir && hardlink {
+                        st.hardlinks.push(HardlinkRef {
+                            dev
+                            file_id
+                            node: base + i.to_u32()
+                        })
+                    }
+                }
+                std.Vec.push_bytes(mut st.tree.name_blob, nslice)
+            }
+
+            // Enqueue child directories: keep on hot local LIFO stack unless workers are idle or stack is deep.
+            if child_count > 0u64 && !progress.cancel.load(.Acquire) {
+                let _ = inflight.fetch_add(child_count, .Relaxed)
+                let start: u64 = 0u64
+                for i in 0u64..n_entries {
+                    let moff = i * SPLIT_META_BYTES
+                    let flags = read_u32_le(mview, moff + 4u64)
+                    let end = read_u32_le(mview, moff + 32u64).to_u64()
+                    let is_dir = (flags & ENT_IS_DIR) != 0u32
+                    let dataless = (flags & ENT_DATALESS) != 0u32
+                    let mount_pt = (flags & ENT_MOUNTPOINT) != 0u32
+                    if is_dir && !dataless && !mount_pt {
+                        let child_path = append_child_path(job.path.view_of(), nslice[start..end])
+                        let dj = DirJob {
+                            path: move child_path
+                            dir_idx: base + i.to_u32()
+                        }
+                        if idle.load(.Relaxed) > 0u64 || local.len() >= 64u64 {
+                            let _ = jobs.try_send(move dj)
+                        } else {
+                            local.push(move dj)
+                        }
+                    }
+                    start = end
+                }
+            }
+            if inflight.fetch_sub(1u64, .AcqRel) == 1u64 {
+                jobs.close()
+            }
+        }
+    }
+    std.sync.Channel.release(move jobs)
+
+    let state = std.sync.Mutex.into_inner(move arena)
+    let finished = state.tree
+    let hlinks = state.hardlinks
+    dedup_hardlinks(mut finished, mut hlinks)
+    finish_tree(mut finished)
+    finished.errors = progress.errors.load(.Relaxed)
+    finished.entry_errors = progress.entry_errors.load(.Relaxed)
+    finished.skipped_cloud_dirs = progress.skipped_cloud_dirs.load(.Relaxed)
+    finished.skipped_mount_points = progress.skipped_mount_points.load(.Relaxed)
+    finished.non_utf8_names = progress.non_utf8_names.load(.Relaxed)
+    finished.cancelled = progress.cancel.load(.Acquire)
+    finished.scan_ns = std.perf.now_ns() - t0
+    progress.done.store(true, .Release)
+    finished
+}
+
+/// Deferred hardlink deduplication outside the arena lock:
+/// sort by (dev, file_id), keep bytes only on the lexicographically first scanned path.
+fn dedup_hardlinks(mut tree: Tree, mut refs: Vec<HardlinkRef>) {
+    if refs.len() <= 1u64 {
+        return
+    }
+    refs.sort_by { a, b =>
+        if a.dev < b.dev {
+            .Less
+        } else if a.dev > b.dev {
+            .Greater
+        } else if a.file_id < b.file_id {
+            .Less
+        } else if a.file_id > b.file_id {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let i: u64 = 0u64
+    let n = refs.len()
+    while i < n {
+        let j = i + 1u64
+        while j < n && refs[j].dev == refs[i].dev && refs[j].file_id == refs[i].file_id {
+            j += 1u64
+        }
+        if j - i > 1u64 {
+            let winner = refs[i].node.to_u64()
+            for k in (i + 1u64)..j {
+                let cand = refs[k].node.to_u64()
+                if compare_path_bytes(tree, cand, winner) is .Less {
+                    winner = cand
+                }
+            }
+            for k in i..j {
+                let node = refs[k].node.to_u64()
+                if node != winner {
+                    tree.alloc[node] = 0u64
+                    tree.logical[node] = 0u64
+                }
+            }
+        }
+        i = j
+    }
+}
+
+@derive(Copy)
+struct SiblingRun {
+    parent: u32
+    first: u32
+    len: u32
+}
+
+/// Bottom-up aggregation + child offsets + largest-first child sort.
+pub fn finish_tree(mut t: Tree) {
+    let n = t.len()
+    if n == 0u64 {
+        return
+    }
+    let runs: Vec<SiblingRun> = []
+    let i: u64 = 1u64
+    while i < n {
+        let p = t.parents[i]
+        let j = i + 1u64
+        while j < n && t.parents[j] == p {
+            j += 1u64
+        }
+        runs.push(SiblingRun { parent: p, first: i.to_u32(), len: (j - i).to_u32() })
+        i = j
+    }
+
+    t.n_files = Vec.filled<u32>(n, 0u32)
+    let rcount = runs.len()
+    for step in 0u64..rcount {
+        let r = runs[rcount - 1u64 - step]
+        let a: u64 = 0u64
+        let l: u64 = 0u64
+        let f: u32 = 0u32
+        let c = true
+        let start = r.first.to_u64()
+        let end = start + r.len.to_u64()
+        for idx in start..end {
+            a += t.alloc[idx]
+            l += t.logical[idx]
+            if t.is_dir(idx) {
+                f += t.n_files[idx]
+            } else {
+                f += 1u32
+            }
+            c = c && t.complete[idx]
+        }
+        let p = r.parent.to_u64()
+        t.alloc[p] += a
+        t.logical[p] += l
+        t.n_files[p] += f
+        t.complete[p] = t.complete[p] && c
+    }
+
+    t.child_off = Vec.filled<u32>(n + 1u64, 0u32)
+    for k in 0u64..rcount {
+        let r = runs[k]
+        t.child_off[r.parent.to_u64()] = r.len
+    }
+    let acc: u32 = 0u32
+    for idx in 0u64..(n + 1u64) {
+        let cnt = t.child_off[idx]
+        t.child_off[idx] = acc
+        acc += cnt
+    }
+    let child_len = if n > 0u64 { n - 1u64 } else { 0u64 }
+    t.children = Vec.filled<u32>(child_len, 0u32)
+    for k in 0u64..rcount {
+        let r = runs[k]
+        let at = t.child_off[r.parent.to_u64()].to_u64()
+        let len = r.len.to_u64()
+        for m in 0u64..len {
+            t.children[at + m] = r.first + m.to_u32()
+        }
+        let slice = t.children.items.slice_mut(at, at + len)
+        sort_children_desc(mut slice, t.alloc.view_of())
+    }
+}
+
+/// Simple insertion/quicksort descending by alloc size (fast on sibling slices of any size).
+pub fn sort_children_desc(mut kids: [u32], alloc: [u64]) {
+    let n = kids.len()
+    if n <= 1u64 {
+        return
+    }
+    if n <= 32u64 {
+        for i in 1u64..n {
+            let key = kids[i]
+            let key_sz = alloc[key.to_u64()]
+            let j = i
+            while j > 0u64 && alloc[kids[j - 1u64].to_u64()] < key_sz {
+                kids[j] = kids[j - 1u64]
+                j -= 1u64
+            }
+            kids[j] = key
+        }
+        return
+    }
+    // Iterative quicksort to avoid deep recursion on huge folders.
+    let lo_stack: Vec<u64> = [0u64]
+    let hi_stack: Vec<u64> = [n - 1u64]
+    while lo_stack.len() > 0u64 {
+        let lo = lo_stack.pop() ?? 0u64
+        let hi = hi_stack.pop() ?? 0u64
+        if hi <= lo {
+            continue
+        }
+        if hi - lo <= 24u64 {
+            for i in (lo + 1u64)..=hi {
+                let key = kids[i]
+                let key_sz = alloc[key.to_u64()]
+                let j = i
+                while j > lo && alloc[kids[j - 1u64].to_u64()] < key_sz {
+                    kids[j] = kids[j - 1u64]
+                    j -= 1u64
+                }
+                kids[j] = key
+            }
+            continue
+        }
+        let mid = lo + (hi - lo) / 2u64
+        let pivot = alloc[kids[mid].to_u64()]
+        let i = lo
+        let j = hi
+        while true {
+            while alloc[kids[i].to_u64()] > pivot {
+                i += 1u64
+            }
+            while alloc[kids[j].to_u64()] < pivot {
+                j -= 1u64
+            }
+            if i >= j {
+                break
+            }
+            let tmp = kids[i]
+            kids[i] = kids[j]
+            kids[j] = tmp
+            i += 1u64
+            if j == 0u64 {
+                break
+            }
+            j -= 1u64
+        }
+        if j > lo {
+            lo_stack.push(lo)
+            hi_stack.push(j)
+        }
+        if j + 1u64 < hi {
+            lo_stack.push(j + 1u64)
+            hi_stack.push(hi)
+        }
+    }
+}

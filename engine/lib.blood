@@ -1,0 +1,5 @@
+namespace engine
+
+pub fn engine_version() -> str {
+    "0.1.0"
+}

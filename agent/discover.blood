@@ -1,0 +1,139 @@
+namespace agent
+
+pub struct DiscoveredAgent {
+    pub profile: AgentProfile
+    pub resolved_path: Option<str>
+    pub ready: bool
+    pub status_note: str
+}
+
+/// Build an augmented PATH containing common user CLI install directories
+/// because GUI apps launched from Finder have a minimal default PATH.
+pub fn build_search_path(home: str, current_path: str) -> str {
+    let extras = [
+        "$home/.local/bin",
+        "$home/.opencode/bin",
+        "$home/.bun/bin",
+        "$home/.nvm/current/bin",
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+    ]
+    let out = std.bytes.Bytes.new()
+    if !current_path.is_empty() {
+        out.push_str(current_path)
+    }
+    for i in 0u64..extras.len() {
+        let dir = extras[i]
+        if !current_path.contains(dir) {
+            if out.len() > 0u64 {
+                out.push_byte(':')
+            }
+            out.push_str(dir)
+        }
+    }
+    out.to_str() ?? current_path.clone()
+}
+
+pub fn resolve_executable(command: str, search_path: str) -> Option<str> needs { std.sys.Fs } {
+    if command.is_empty() {
+        return .None
+    }
+    if command.starts_with("/") {
+        return if (std.sys.Fs.exists(command) ?? false) { .Some(command.clone()) } else { .None }
+    }
+    let dirs = search_path.split(":")
+    for i in 0u64..dirs.len() {
+        let d = dirs[i].clone()
+        if d.is_empty() {
+            continue
+        }
+        let full = "$d/$command"
+        if (std.sys.Fs.exists(full) ?? false) {
+            return .Some(full)
+        }
+    }
+    .None
+}
+
+fn check_codex_ready(exe: str, search_path: str, home: str) -> (bool, str) needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: exe.clone()
+        args: ["login", "status"]
+        cwd: home.clone()
+        env: .Some(["PATH=$search_path", "HOME=$home"])
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 5000000000u64
+    }
+    let res = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.IoError { .. } => return (false, "status check failed")
+        std.sys.Nonzero { .. } => return (false, "not logged in")
+    }
+    let _ = res
+    (true, "ready (codex app-server)")
+}
+
+fn check_opencode_ready(exe: str, search_path: str, home: str) -> (bool, str) needs { std.sys.Process } {
+    // Do NOT rely on `opencode auth list`: custom providers appear in `opencode models`
+    // even when `auth list` says "No authenticated integrations".
+    let cmd = std.sys.Command {
+        program: exe.clone()
+        args: ["models"]
+        cwd: home.clone()
+        env: .Some(["PATH=$search_path", "HOME=$home"])
+        stdout: .Capture
+        stderr: .Null
+        timeout_ns: 5000000000u64
+    }
+    let res = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.IoError { .. } => return (true, "installed (acp)")
+        std.sys.Nonzero { .. } => return (true, "installed (check models)")
+    }
+    let out = res.stdout
+    if out.trim().is_empty() {
+        (false, "no models configured")
+    } else {
+        (true, "ready (acp)")
+    }
+}
+
+pub fn discover_agents(cfg: AppConfig, home: str) -> (Vec<DiscoveredAgent>, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let raw_path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+    let search_path = build_search_path(home, raw_path)
+    let out: Vec<DiscoveredAgent> = []
+    for i in 0u64..cfg.agents.len() {
+        let p = cfg.agents[i].clone()
+        if !p.enabled {
+            continue
+        }
+        let resolved = resolve_executable(p.command, search_path)
+        let ready = false
+        let note = "not installed"
+        if resolved is .Some(exe) {
+            if p.id == "codex" && p.transport is .CodexAppServer {
+                let (ok, msg) = check_codex_ready(exe, search_path, home)
+                ready = ok
+                note = msg
+            } else if p.id == "opencode" {
+                let (ok, msg) = check_opencode_ready(exe, search_path, home)
+                ready = ok
+                note = msg
+            } else {
+                ready = true
+                note = match p.transport {
+                    .AcpStdio => "ready (acp)"
+                    .CodexAppServer => "ready (app-server)"
+                }
+            }
+        }
+        out.push(DiscoveredAgent {
+            profile: p
+            resolved_path: resolved
+            ready
+            status_note: note
+        })
+    }
+    (out, search_path)
+}

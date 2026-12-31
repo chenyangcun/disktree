@@ -1,0 +1,284 @@
+namespace disktree
+
+@derive(Copy)
+pub struct RingArc {
+    pub node: u64
+    pub ring: u32
+    pub a0: f64
+    pub a1: f64
+    pub is_dir: bool
+    pub is_free: bool
+    pub color: Rgb
+}
+
+pub struct RingsScene {
+    pub pt_w: f64
+    pub pt_h: f64
+    pub width: u64
+    pub height: u64
+    pub scale: f64
+    pub cx: f64
+    pub cy: f64
+    pub radii: Vec<f64>
+    pub arcs: Vec<RingArc>
+    pub rgba: Vec<u8>
+}
+
+pub fn empty_rings() -> RingsScene {
+    RingsScene {
+        pt_w: 0.0
+        pt_h: 0.0
+        width: 0u64
+        height: 0u64
+        scale: 1.0
+        cx: 0.0
+        cy: 0.0
+        radii: []
+        arcs: []
+        rgba: []
+    }
+}
+
+fn hsv_to_rgb(h_in: f64, s: f64, v: f64) -> Rgb {
+    let h = h_in - h_in.floor()
+    let sector = (h * 6.0).floor().to_u32() % 6u32
+    let f = h * 6.0 - (h * 6.0).floor()
+    let p = v * (1.0 - s)
+    let q = v * (1.0 - f * s)
+    let t = v * (1.0 - (1.0 - f) * s)
+    match sector {
+        0u32 => Rgb { r: v, g: t, b: p }
+        1u32 => Rgb { r: q, g: v, b: p }
+        2u32 => Rgb { r: p, g: v, b: t }
+        3u32 => Rgb { r: p, g: q, b: v }
+        4u32 => Rgb { r: t, g: p, b: v }
+        _ => Rgb { r: v, g: p, b: q }
+    }
+}
+
+fn ring_color(is_dir: bool, ring: u32, mid: f64) -> Rgb {
+    let two_pi: f64 = 6.283185307179586
+    let d = ring.to_f64()
+    if is_dir {
+        let sat = 0.72 - 0.045 * d
+        let sat_c = if sat < 0.42 { 0.42 } else { sat }
+        let val = 0.86 + 0.014 * d
+        let val_c = if val > 0.95 { 0.95 } else { val }
+        hsv_to_rgb(0.56 + mid / two_pi, sat_c, val_c)
+    } else {
+        let val = 0.58 + 0.025 * d
+        let val_c = if val > 0.74 { 0.74 } else { val }
+        hsv_to_rgb(0.56 + mid / two_pi, 0.06, val_c)
+    }
+}
+
+fn collect_arcs(tree: engine.Tree, dir: u64, ring: u32, max_rings: u32, start: f64, span: f64, radii: [f64], mut arcs: Vec<RingArc>) {
+    if ring >= max_rings {
+        return
+    }
+    let min_ang = 2.0 / radii[ring.to_u64()]
+    if span < min_ang {
+        return
+    }
+    let total = tree.alloc[dir].to_f64()
+    if total <= 0.0 {
+        return
+    }
+    let a = start
+    let s_ix = tree.kid_start(dir)
+    let e_ix = tree.kid_end(dir)
+    for k in s_ix..e_ix {
+        let child = tree.children[k].to_u64()
+        let bytes = tree.alloc[child].to_f64()
+        let seg = span * bytes / total
+        if seg < min_ang {
+            break
+        }
+        let is_dir = tree.is_dir(child)
+        arcs.push(RingArc {
+            node: child
+            ring
+            a0: a
+            a1: a + seg
+            is_dir
+            is_free: false
+            color: ring_color(is_dir, ring, a + seg * 0.5)
+        })
+        if is_dir {
+            collect_arcs(tree, child, ring + 1u32, max_rings, a, seg, radii, mut arcs)
+        }
+        a += seg
+    }
+}
+
+/// Render DaisyDisk-style concentric rings at native backing scale.
+pub fn render_rings(
+    tree: engine.Tree,
+    root: u64,
+    pt_w: f64,
+    pt_h: f64,
+    scale: f64,
+    show_free: bool,
+    free_bytes: u64,
+) -> RingsScene needs { std.tasks.Tasks } {
+    let sc = if scale < 1.0 { 1.0 } else if scale > 2.0 { 2.0 } else { scale }
+    let width = (pt_w * sc).round().to_u64()
+    let height = (pt_h * sc).round().to_u64()
+    if tree.is_empty() || width < 40u64 || height < 40u64 {
+        return empty_rings()
+    }
+    let cx = pt_w * 0.5
+    let cy = pt_h * 0.5
+    let min_dim = if pt_w < pt_h { pt_w } else { pt_h }
+    let outer = min_dim * 0.5 - 20.0
+    if outer < 40.0 { outer = 40.0 }
+    let ring_count: u32 = if outer > 250.0 { 7u32 } else { 5u32 }
+    let hole = outer * 0.27
+    let weights: Vec<f64> = []
+    let w_cur: f64 = 1.0
+    let w_sum: f64 = 0.0
+    for _ in 0u32..ring_count {
+        weights.push(w_cur)
+        w_sum += w_cur
+        w_cur *= 0.87
+    }
+    let unit = (outer - hole) / w_sum
+    let radii: Vec<f64> = [hole]
+    let acc = hole
+    for i in 0u64..weights.len() {
+        acc += weights[i] * unit
+        radii.push(acc)
+    }
+
+    let arcs: Vec<RingArc> = []
+    let two_pi: f64 = 6.283185307179586
+    let used = tree.alloc[root].to_f64()
+    if show_free && root == 0u64 && free_bytes > 0u64 {
+        let fb = free_bytes.to_f64()
+        let used_span = two_pi * used / (used + fb)
+        collect_arcs(tree, root, 0u32, ring_count, 0.0, used_span, radii.view_of(), mut arcs)
+        arcs.push(RingArc {
+            node: 0u64
+            ring: 0u32
+            a0: used_span
+            a1: two_pi
+            is_dir: false
+            is_free: true
+            color: Rgb { r: 0.16, g: 0.16, b: 0.19 }
+        })
+    } else {
+        collect_arcs(tree, root, 0u32, ring_count, 0.0, two_pi, radii.view_of(), mut arcs)
+    }
+
+    let rgba = Vec.filled<u8>(width * height * 4u64, 22u8)
+    let row_stride = width * 4u64
+    let arcs_v = arcs.view_of()
+    let rad_v = radii.view_of()
+    let half_pi: f64 = 1.5707963267948966
+    let chunk_rows: u64 = 16u64
+
+    std.tasks.par_for_chunks_mut(mut rgba.items.slice_mut(0u64, rgba.len()), chunk_rows * row_stride) { chunk_ix, mut band =>
+        let y_start = chunk_ix * chunk_rows
+        let rows_in_band = band.len() / row_stride
+        for ly in 0u64..rows_in_band {
+            let py = ((y_start + ly).to_f64() + 0.5) / sc
+            let dy = py - cy
+            let p_row = ly * row_stride
+            for x in 0u64..width {
+                let px = (x.to_f64() + 0.5) / sc
+                let dx = px - cx
+                let r = (dx * dx + dy * dy).sqrt()
+                let p = p_row + x * 4u64
+                if r < rad_v[0u64] - 2.5 {
+                    band[p] = 34u8
+                    band[p + 1u64] = 34u8
+                    band[p + 2u64] = 39u8
+                    band[p + 3u64] = 255u8
+                } else if r >= rad_v[0u64] && r < rad_v[rad_v.len() - 1u64] {
+                    let ring_i: u32 = 0u32
+                    let r0 = rad_v[0u64]
+                    let r1 = rad_v[1u64]
+                    for ri in 0u64..(rad_v.len() - 1u64) {
+                        if r >= rad_v[ri] && r < rad_v[ri + 1u64] {
+                            ring_i = ri.to_u32()
+                            r0 = rad_v[ri]
+                            r1 = rad_v[ri + 1u64]
+                            break
+                        }
+                    }
+                    if r < r0 + 0.9 || r > r1 - 0.45 {
+                        band[p] = 22u8; band[p + 1u64] = 22u8; band[p + 2u64] = 25u8; band[p + 3u64] = 255u8
+                        continue
+                    }
+                    let ang = dy.atan2(dx) + half_pi
+                    if ang < 0.0 { ang += two_pi }
+                    let hit_opt: Option<RingArc> = .None
+                    for ai in 0u64..arcs_v.len() {
+                        let a = arcs_v[ai]
+                        if a.ring == ring_i && ang >= a.a0 && ang < a.a1 {
+                            hit_opt = .Some(a)
+                            break
+                        }
+                    }
+                    if hit_opt is .Some(a) {
+                        let t = (r - r0) / (r1 - r0)
+                        let shade = 1.0 - 0.22 * t
+                        let gap_px = (r * (ang - a.a0) < 0.9) || (r * (a.a1 - ang) < 0.45)
+                        if gap_px && (a.a1 - a.a0) < two_pi - 0.001 {
+                            band[p] = 22u8; band[p + 1u64] = 22u8; band[p + 2u64] = 25u8; band[p + 3u64] = 255u8
+                        } else {
+                            band[p] = clamp_u8(a.color.r * shade * 255.0)
+                            band[p + 1u64] = clamp_u8(a.color.g * shade * 255.0)
+                            band[p + 2u64] = clamp_u8(a.color.b * shade * 255.0)
+                            band[p + 3u64] = 255u8
+                        }
+                    } else {
+                        band[p] = 22u8; band[p + 1u64] = 22u8; band[p + 2u64] = 25u8; band[p + 3u64] = 255u8
+                    }
+                } else {
+                    band[p] = 22u8; band[p + 1u64] = 22u8; band[p + 2u64] = 25u8; band[p + 3u64] = 255u8
+                }
+            }
+        }
+    }
+
+    RingsScene { pt_w, pt_h, width, height, scale: sc, cx, cy, radii, arcs, rgba }
+}
+
+@derive(Copy)
+pub enum RingHit {
+    Center
+    Arc(RingArc)
+}
+
+/// Hit-test in logical points.
+pub fn rings_hit(scene: RingsScene, ptx: f64, pty: f64) -> Option<RingHit> {
+    if scene.radii.len() < 2u64 {
+        return .None
+    }
+    let dx = ptx - scene.cx
+    let dy = pty - scene.cy
+    let r = (dx * dx + dy * dy).sqrt()
+    if r < scene.radii[0u64] {
+        return .Some(.Center)
+    }
+    let ring_opt: Option<u32> = .None
+    for i in 0u64..(scene.radii.len() - 1u64) {
+        if r >= scene.radii[i] && r < scene.radii[i + 1u64] {
+            ring_opt = .Some(i.to_u32())
+            break
+        }
+    }
+    if ring_opt is .Some(ri) {
+        let two_pi: f64 = 6.283185307179586
+        let ang = dy.atan2(dx) + 1.5707963267948966
+        if ang < 0.0 { ang += two_pi }
+        for ai in 0u64..scene.arcs.len() {
+            let a = scene.arcs[ai]
+            if a.ring == ri && ang >= a.a0 && ang < a.a1 {
+                return .Some(.Arc(a))
+            }
+        }
+    }
+    .None
+}

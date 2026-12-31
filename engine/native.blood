@@ -1,0 +1,310 @@
+namespace engine
+
+// Flag bits matching engine/native/macos_scan.h
+pub const ENT_IS_DIR: u32 = 1u32
+pub const ENT_DATALESS: u32 = 2u32
+pub const ENT_MOUNTPOINT: u32 = 4u32
+pub const ENT_HARDLINK: u32 = 8u32
+pub const ENT_ERROR: u32 = 16u32
+pub const ENT_INVALID: u32 = 32u32
+
+pub const BULK_RECORD_HEADER: u64 = 40u64
+pub const SPLIT_META_BYTES: u64 = 40u64
+
+pub shareable extern service MacFsSys {
+    fn cpu_count() -> i32 = "dt_mac_cpu_count"
+    fn set_qos_user_initiated() -> i32 = "dt_mac_set_qos_user_initiated"
+    fn set_qos_user_interactive() -> i32 = "dt_mac_set_qos_user_interactive"
+    fn open_dir(path: std.ffi.CStr) -> i32 = "dt_mac_open_dir"
+    fn open_dir_bytes_raw(path: [u8]) -> i32 = "dt_mac_open_dir_bytes"
+    fn close_fd(fd: i32) -> i32 = "dt_mac_close_fd"
+    fn read_bulk_entries(
+        dirfd: i32,
+        mut raw_buf: [u8],
+        mut out_buf: [u8],
+        mut out_bytes_used: u64,
+        mut out_entry_errors: u32,
+    ) -> i32 = "dt_mac_read_bulk_entries"
+    fn read_bulk_entries_split(
+        dirfd: i32,
+        mut raw_buf: [u8],
+        mut out_meta: [u8],
+        mut out_names: [u8],
+        mut out_names_used: u64,
+        mut out_entry_errors: u32,
+        mut out_more: u32,
+    ) -> i32 = "dt_mac_read_bulk_entries_split"
+    fn is_dataless_path(path: std.ffi.CStr) -> i32 = "dt_mac_is_dataless_path"
+    fn path_exists(path: std.ffi.CStr) -> i32 = "dt_mac_path_exists"
+    fn is_dir_path(path: std.ffi.CStr) -> i32 = "dt_mac_is_dir_path"
+    fn file_mtime_sec(path: std.ffi.CStr) -> i64 = "dt_mac_file_mtime_sec"
+    fn volume_used_bytes(path: std.ffi.CStr) -> u64 = "dt_mac_volume_used_bytes"
+    fn volume_free_bytes(path: std.ffi.CStr) -> u64 = "dt_mac_volume_free_bytes"
+    fn remove_recursive(path: std.ffi.CStr) -> i32 = "dt_mac_remove_recursive"
+    fn zoom_key_window() -> i32 = "dt_mac_zoom_key_window"
+    fn snap_open_write(path: std.ffi.CStr) -> i32 = "dt_mac_snap_open_write"
+    fn snap_open_read(path: std.ffi.CStr) -> i32 = "dt_mac_snap_open_read"
+    fn snap_write_u8(fd: i32, buf: [u8]) -> i32 = "dt_mac_snap_write_u8"
+    fn snap_write_u32(fd: i32, buf: [u32]) -> i32 = "dt_mac_snap_write_u32"
+    fn snap_write_u64(fd: i32, buf: [u64]) -> i32 = "dt_mac_snap_write_u64"
+    fn snap_read_u8(fd: i32, mut buf: [u8]) -> i32 = "dt_mac_snap_read_u8"
+    fn snap_read_u32(fd: i32, mut buf: [u32]) -> i32 = "dt_mac_snap_read_u32"
+    fn snap_read_u64(fd: i32, mut buf: [u64]) -> i32 = "dt_mac_snap_read_u64"
+    fn snap_commit(fd: i32, tmp_path: std.ffi.CStr, final_path: std.ffi.CStr) -> i32 = "dt_mac_snap_commit"
+    fn snap_abort(fd: i32, tmp_path: std.ffi.CStr) -> i32 = "dt_mac_snap_abort"
+    fn tray_install() -> i32 = "dt_mac_tray_install"
+    fn tray_remove() = "dt_mac_tray_remove"
+    fn tray_set_status(short_title: std.ffi.CStr, warn_level: i32) = "dt_mac_tray_set_status"
+    fn tray_set_header(
+        header_text: std.ffi.CStr,
+        delta_text: std.ffi.CStr,
+        pace_text: std.ffi.CStr,
+        since_title: std.ffi.CStr,
+        warn_level: i32,
+        range_idx: i32,
+    ) = "dt_mac_tray_set_header"
+    fn tray_set_chart(ts_secs: [i64], free_gbs: [f64], total_gb: f64, range_idx: i32) = "dt_mac_tray_set_chart"
+    fn tray_clear_changes() = "dt_mac_tray_clear_changes"
+    fn tray_add_change(
+        name: std.ffi.CStr,
+        subtitle: std.ffi.CStr,
+        delta_text: std.ffi.CStr,
+        full_path: std.ffi.CStr,
+        is_growth: i32,
+    ) = "dt_mac_tray_add_change"
+    fn tray_refresh_ui() = "dt_mac_tray_refresh_ui"
+    fn tray_poll_action_raw(mut out_path: [u8], mut out_path_len: u64, mut out_range: i32) -> i32 = "dt_mac_tray_poll_action"
+    fn hide_main_window() = "dt_mac_hide_main_window"
+    fn show_main_window() = "dt_mac_show_main_window"
+    fn local_hhmm_raw(unix_s: i64, mut out: [u8]) -> i32 = "dt_mac_local_hhmm"
+    fn watch_start(home: std.ffi.CStr) -> i32 = "dt_mac_watch_start"
+    fn watch_stop() = "dt_mac_watch_stop"
+    fn watch_poll_dir_raw(mut out_path: [u8]) -> i32 = "dt_mac_watch_poll_dir"
+    fn watch_poll_trashed_app_raw(mut out_path: [u8]) -> i32 = "dt_mac_watch_poll_trashed_app"
+    fn move_item_safe(src: std.ffi.CStr, dst: std.ffi.CStr) -> i32 = "dt_mac_move_item_safe"
+}
+
+pub fn default_worker_count_mac() -> u64 needs { MacFsSys } {
+    let n = MacFsSys.cpu_count()
+    if n < 4i32 { 4u64 } else if n > 16i32 { 16u64 } else { n.to_u64() }
+}
+
+pub fn open_dir_bytes(path: [u8]) -> i32 needs { MacFsSys } {
+    MacFsSys.open_dir_bytes_raw(path)
+}
+
+pub fn path_exists_mac(path: str) -> bool needs { MacFsSys } {
+    provide { std.mem.Arena } {
+        let cs = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return false }
+        MacFsSys.path_exists(cs) != 0i32
+    }
+}
+
+pub fn is_dir_mac(path: str) -> bool needs { MacFsSys } {
+    provide { std.mem.Arena } {
+        let cs = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return false }
+        MacFsSys.is_dir_path(cs) != 0i32
+    }
+}
+
+pub fn is_dataless_mac(path: str) -> bool needs { MacFsSys } {
+    provide { std.mem.Arena } {
+        let cs = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return false }
+        MacFsSys.is_dataless_path(cs) != 0i32
+    }
+}
+
+pub fn file_mtime_sec_mac(path: str) -> i64 needs { MacFsSys } {
+    provide { std.mem.Arena } {
+        let cs = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return -1i64 }
+        MacFsSys.file_mtime_sec(cs)
+    }
+}
+
+pub fn volume_used_bytes_mac(path: str) -> u64 needs { MacFsSys } {
+    provide { std.mem.Arena } {
+        let cs = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return 0u64 }
+        MacFsSys.volume_used_bytes(cs)
+    }
+}
+
+pub fn volume_free_bytes_mac(path: str) -> u64 needs { MacFsSys } {
+    provide { std.mem.Arena } {
+        let cs = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return 0u64 }
+        MacFsSys.volume_free_bytes(cs)
+    }
+}
+
+pub fn remove_recursive_mac(path: str) -> bool needs { MacFsSys } {
+    provide { std.mem.Arena } {
+        let cs = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return false }
+        MacFsSys.remove_recursive(cs) == 0i32
+    }
+}
+
+pub fn zoom_key_window_mac() needs { MacFsSys } {
+    let _ = MacFsSys.zoom_key_window()
+}
+
+pub fn snap_open_write_mac(path: str) -> i32 needs { MacFsSys } {
+    provide { std.mem.Arena } {
+        let cs = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return -1i32 }
+        MacFsSys.snap_open_write(cs)
+    }
+}
+
+pub fn snap_open_read_mac(path: str) -> i32 needs { MacFsSys } {
+    provide { std.mem.Arena } {
+        let cs = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return -1i32 }
+        MacFsSys.snap_open_read(cs)
+    }
+}
+
+pub fn snap_commit_mac(fd: i32, tmp_path: str, final_path: str) -> bool needs { MacFsSys } {
+    provide { std.mem.Arena } {
+        let ct = try { std.ffi.CStr.from_str(tmp_path)? } catch { std.Malformed { .. } => return false }
+        let cf = try { std.ffi.CStr.from_str(final_path)? } catch { std.Malformed { .. } => return false }
+        MacFsSys.snap_commit(fd, ct, cf) == 0i32
+    }
+}
+
+pub fn snap_abort_mac(fd: i32, tmp_path: str) needs { MacFsSys } {
+    provide { std.mem.Arena } {
+        let ct = try { std.ffi.CStr.from_str(tmp_path)? } catch { std.Malformed { .. } => return () }
+        let _ = MacFsSys.snap_abort(fd, ct)
+    }
+}
+
+pub fn tray_install_mac() needs { MacFsSys } {
+    let _ = MacFsSys.tray_install()
+}
+
+pub fn tray_remove_mac() needs { MacFsSys } {
+    MacFsSys.tray_remove()
+}
+
+pub fn tray_set_status_mac(short_title: str, warn_level: i32) needs { MacFsSys } {
+    provide { std.mem.Arena } {
+        let cs = try { std.ffi.CStr.from_str(short_title)? } catch { std.Malformed { .. } => return () }
+        MacFsSys.tray_set_status(cs, warn_level)
+    }
+}
+
+pub fn tray_set_header_mac(
+    header_text: str,
+    delta_text: str,
+    pace_text: str,
+    since_title: str,
+    warn_level: i32,
+    range_idx: i32,
+) needs { MacFsSys } {
+    provide { std.mem.Arena } {
+        let ch = try { std.ffi.CStr.from_str(header_text)? } catch { std.Malformed { .. } => return () }
+        let cd = try { std.ffi.CStr.from_str(delta_text)? } catch { std.Malformed { .. } => return () }
+        let cp = try { std.ffi.CStr.from_str(pace_text)? } catch { std.Malformed { .. } => return () }
+        let cs = try { std.ffi.CStr.from_str(since_title)? } catch { std.Malformed { .. } => return () }
+        MacFsSys.tray_set_header(ch, cd, cp, cs, warn_level, range_idx)
+    }
+}
+
+pub fn tray_add_change_mac(name: str, subtitle: str, delta_text: str, full_path: str, is_growth: bool) needs { MacFsSys } {
+    provide { std.mem.Arena } {
+        let cn = try { std.ffi.CStr.from_str(name)? } catch { std.Malformed { .. } => return () }
+        let cs = try { std.ffi.CStr.from_str(subtitle)? } catch { std.Malformed { .. } => return () }
+        let cd = try { std.ffi.CStr.from_str(delta_text)? } catch { std.Malformed { .. } => return () }
+        let cp = try { std.ffi.CStr.from_str(full_path)? } catch { std.Malformed { .. } => return () }
+        MacFsSys.tray_add_change(cn, cs, cd, cp, if is_growth { 1i32 } else { 0i32 })
+    }
+}
+
+pub enum TrayAction {
+    None
+    OpenMain
+    ScanNow
+    Quit
+    OpenPath(str)
+    RangeChanged(i32)
+}
+
+pub fn tray_poll_action_mac() -> TrayAction needs { MacFsSys } {
+    let buf = Vec.filled<u8>(1024u64, 0u8)
+    let plen: u64 = 0u64
+    let rng: i32 = 0i32
+    let act = MacFsSys.tray_poll_action_raw(mut buf.items.slice_mut(0u64, 1024u64), mut plen, mut rng)
+    match act {
+        1i32 => .OpenMain
+        2i32 => .ScanNow
+        3i32 => .Quit
+        4i32 => {
+            let p = lossy_utf8(buf.view_of()[0u64..plen])
+            .OpenPath(p)
+        }
+        5i32 => .RangeChanged(rng)
+        _ => .None
+    }
+}
+
+pub fn hide_main_window_mac() needs { MacFsSys } {
+    MacFsSys.hide_main_window()
+}
+
+pub fn show_main_window_mac() needs { MacFsSys } {
+    MacFsSys.show_main_window()
+}
+
+pub fn format_hhmm_local_mac(unix_s: i64) -> str needs { MacFsSys } {
+    let buf = Vec.filled<u8>(16u64, 0u8)
+    let n = MacFsSys.local_hhmm_raw(unix_s, mut buf.items.slice_mut(0u64, 16u64))
+    if n <= 0i32 { return "00:00" }
+    let len = std.num.min(n.to_u64(), 16u64)
+    lossy_utf8(buf.view_of()[0u64..len])
+}
+
+pub fn watch_start_mac(home: str) -> bool needs { MacFsSys } {
+    provide { std.mem.Arena } {
+        let ch = try { std.ffi.CStr.from_str(home)? } catch { std.Malformed { .. } => return false }
+        MacFsSys.watch_start(ch) == 0i32
+    }
+}
+
+pub fn watch_stop_mac() needs { MacFsSys } {
+    MacFsSys.watch_stop()
+}
+
+pub fn watch_poll_dir_mac() -> Option<str> needs { MacFsSys } {
+    let buf = Vec.filled<u8>(1024u64, 0u8)
+    let n = MacFsSys.watch_poll_dir_raw(mut buf.items.slice_mut(0u64, 1024u64))
+    if n <= 0i32 { return .None }
+    let len = std.num.min(n.to_u64(), 1024u64)
+    .Some(lossy_utf8(buf.view_of()[0u64..len]))
+}
+
+pub fn watch_poll_trashed_app_mac() -> Option<str> needs { MacFsSys } {
+    let buf = Vec.filled<u8>(1024u64, 0u8)
+    let n = MacFsSys.watch_poll_trashed_app_raw(mut buf.items.slice_mut(0u64, 1024u64))
+    if n <= 0i32 { return .None }
+    let len = std.num.min(n.to_u64(), 1024u64)
+    .Some(lossy_utf8(buf.view_of()[0u64..len]))
+}
+
+pub fn move_item_safe_mac(src: str, dst: str) -> bool needs { MacFsSys } {
+    provide { std.mem.Arena } {
+        let cs = try { std.ffi.CStr.from_str(src)? } catch { std.Malformed { .. } => return false }
+        let cd = try { std.ffi.CStr.from_str(dst)? } catch { std.Malformed { .. } => return false }
+        MacFsSys.move_item_safe(cs, cd) == 0i32
+    }
+}
+
+pub fn read_u32_le(b: [u8], off: u64) -> u32 {
+    let b0 = b[off].to_u32()
+    let b1 = b[off + 1u64].to_u32()
+    let b2 = b[off + 2u64].to_u32()
+    let b3 = b[off + 3u64].to_u32()
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+pub fn read_u64_le(b: [u8], off: u64) -> u64 {
+    let lo = read_u32_le(b, off).to_u64()
+    let hi = read_u32_le(b, off + 4u64).to_u64()
+    lo | (hi << 32u64)
+}

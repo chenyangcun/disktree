@@ -1,0 +1,273 @@
+namespace engine
+
+pub struct OrphanItem {
+    pub node: u64
+    pub path: str
+    pub name: str
+    pub location: str
+    pub bytes: u64
+    pub reason: str
+}
+
+/// Normalize an app or folder name for fuzzy matching: ASCII lowercase, strip spaces/-/_/. and ".app" suffix.
+pub fn normalize_app_token(raw: str) -> str {
+    let s = raw.clone()
+    if s.ends_with(".app") && s.len() > 4u64 {
+        s = s[0u64..(s.len() - 4u64)].clone()
+    } else if s.ends_with(".savedState") && s.len() > 11u64 {
+        s = s[0u64..(s.len() - 11u64)].clone()
+    } else if s.ends_with(".plist") && s.len() > 6u64 {
+        s = s[0u64..(s.len() - 6u64)].clone()
+    } else if s.ends_with(".binarycookies") && s.len() > 14u64 {
+        s = s[0u64..(s.len() - 14u64)].clone()
+    }
+    let b: [u8] = s
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..b.len() {
+        let ch = b[i]
+        if ch == ' ' || ch == '-' || ch == '_' || ch == '.' || ch == '/' {
+            continue
+        }
+        if ch >= 'A' && ch <= 'Z' {
+            out.push_byte(ch + 32u8)
+        } else {
+            out.push_byte(ch)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn is_uuid_like(name: str) -> bool {
+    let b: [u8] = name
+    if b.len() != 36u64 { return false }
+    for i in 0u64..36u64 {
+        let ch = b[i]
+        if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
+            if ch != '-' { return false }
+        } else {
+            let is_hex = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')
+            if !is_hex { return false }
+        }
+    }
+    true
+}
+
+fn is_skip_orphan_name(norm: str) -> bool {
+    if norm.len() < 3u64 { return true }
+    if norm.starts_with("comapple") || norm.starts_with("groupcomapple") || norm.starts_with("apple") {
+        return true
+    }
+    let skips = [
+        "disktree", "system", "icloud", "spotlight", "coremedia", "coreservices",
+        "crashreporter", "crashlytics", "sentrycrash", "sparkle", "keystone",
+        "sharedfilelist", "geocache", "cloudstorage", "mobiledocuments",
+        "keychains", "messages", "photos", "safari", "finder", "dock",
+        "audio", "fonts", "colorpickers", "dictionaries", "quicklook",
+        "screensavers", "services", "automator", "byhost", "httpstorages",
+        "google", "microsoft", "mozilla", "adobe", "jetbrains", "homebrew",
+        "pip", "node", "npm", "yarn", "pnpm", "bun", "cargo", "rust",
+        "python", "go", "java", "maven", "gradle", "cocoapods", "flutter",
+        "xcode", "developer", "simulator", "caches", "metadata", "biome",
+        "addressbook", "calendars", "knowledge", "familycircle", "passkit",
+        "trial", "siri", "assistant", "handoff", "homekit", "health",
+        "stickers", "voiceservices", "ubiquity", "cef", "electron",
+        "logs", "diagnosticreports", "preferences", "containers",
+        // Common developer, build, runtime, and AI CLI tool caches (not uninstalled GUI .app bundles)
+        "rea", "codex", "opencode", "claude", "agy", "antigravity", "gemini",
+        "ollama", "huggingface", "torch", "pytorch", "gobuild", "gflowcli",
+        "javaanalyzer", "playwright", "puppeteer", "cypress", "msplaywright",
+        "esbuild", "vite", "turbo", "swc", "bazel", "nix", "deno", "zig", "blood",
+        "ccache", "sccache", "cmake", "ninja", "llvm", "clang", "swift", "swiftpm",
+        "rustup", "ruff", "mypy", "pytest", "black", "poetry", "pypoetry",
+        "conda", "miniforge", "pyenv", "rbenv", "mise", "asdf", "volta",
+        "fnm", "nvm", "precommit", "uv", "terraform", "ansible", "helm",
+        "kubectl", "docker", "podman", "colima", "orbstack", "lima",
+        "gh", "git", "ripgrep", "fzf", "starship", "tmux", "neovim", "nvim",
+        "aws", "gcloud", "azure", "stripe", "vercel", "wrangler", "fly",
+        "railway", "supabase", "prisma", "typst", "pandoc", "ffmpeg", "imagemagick",
+    ]
+    for i in 0u64..skips.len() {
+        if norm == skips[i] {
+            return true
+        }
+    }
+    if norm.ends_with("cli")
+        || norm.contains("sharedfilelist")
+        || norm.contains("crashreporter")
+        || norm.contains("applicationrecentdocuments")
+        || norm.contains("systemcache")
+        || norm.contains("darwin")
+    {
+        return true
+    }
+    false
+}
+
+fn push_unique_token(mut tokens: Vec<str>, move tok: str) {
+    if tok.len() < 3u64 { return () }
+    for i in 0u64..tokens.len() {
+        if tokens[i] == tok { return () }
+    }
+    tokens.push(move tok)
+}
+
+fn collect_apps_from_dir(dir: str, mut tokens: Vec<str>) needs { std.sys.Fs } {
+    let listing = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return () }
+    for i in 0u64..listing.len() {
+        let nm = listing[i].name
+        if nm.ends_with(".app") {
+            let tok = normalize_app_token(nm)
+            push_unique_token(mut tokens, tok.clone())
+            // Common vendor/alias pairings inspired by Pearcleaner Conditions.swift
+            if tok == "visualstudiocode" { push_unique_token(mut tokens, "code"); push_unique_token(mut tokens, "vscode") }
+            if tok == "visualstudiocodeinsiders" { push_unique_token(mut tokens, "codeinsiders"); push_unique_token(mut tokens, "vscodeinsiders") }
+            if tok == "googlechrome" { push_unique_token(mut tokens, "chrome") }
+            if tok == "microsoftedge" { push_unique_token(mut tokens, "edgemac"); push_unique_token(mut tokens, "edge") }
+            if tok == "iterm" { push_unique_token(mut tokens, "iterm2") }
+            if tok == "arc" { push_unique_token(mut tokens, "thebrowser") }
+            if tok == "logioptionsplus" { push_unique_token(mut tokens, "logi") }
+            if tok == "bravebrowser" { push_unique_token(mut tokens, "brave") }
+            if tok == "docker" { push_unique_token(mut tokens, "dockerdesktop") }
+            if tok == "wechat" { push_unique_token(mut tokens, "tencent") }
+        }
+    }
+}
+
+/// Collect normalized tokens for all installed applications on this Mac.
+pub fn collect_installed_app_tokens(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let tokens: Vec<str> = []
+    collect_apps_from_dir("/Applications", mut tokens)
+    collect_apps_from_dir("/Applications/Utilities", mut tokens)
+    collect_apps_from_dir("/System/Applications", mut tokens)
+    collect_apps_from_dir("/System/Applications/Utilities", mut tokens)
+    collect_apps_from_dir("$home/Applications", mut tokens)
+    tokens
+}
+
+fn matches_installed_app(norm_item: str, tokens: [str]) -> bool {
+    for i in 0u64..tokens.len() {
+        let tok = tokens[i]
+        if norm_item == tok {
+            return true
+        }
+        // Only substring-match meaningful tokens (>= 4 chars) to avoid false hits like "go" or "arc".
+        if tok.len() >= 4u64 && norm_item.contains(tok) {
+            return true
+        }
+        if norm_item.len() >= 5u64 && tok.contains(norm_item) {
+            return true
+        }
+    }
+    false
+}
+
+/// Zero-extra-IO orphan/residue scan over the in-memory Tree.
+/// Compares standard ~/Library subdirectories against installed app tokens and Pearcleaner-style exclusions.
+pub fn find_orphan_residue(
+    t: Tree,
+    home: str,
+    installed_tokens: [str],
+    min_bytes: u64,
+) -> Vec<OrphanItem> {
+    let out: Vec<OrphanItem> = []
+    if t.is_empty() || installed_tokens.len() == 0u64 {
+        return out
+    }
+    let h = normalize_simple(home)
+    let locs = [
+        ("Application Support", "$h/Library/Application Support"),
+        ("Caches", "$h/Library/Caches"),
+        ("Containers", "$h/Library/Containers"),
+        ("Group Containers", "$h/Library/Group Containers"),
+        ("HTTPStorages", "$h/Library/HTTPStorages"),
+        ("Saved State", "$h/Library/Saved Application State"),
+        ("Logs", "$h/Library/Logs"),
+        ("WebKit", "$h/Library/WebKit"),
+        ("LaunchAgents", "$h/Library/LaunchAgents"),
+    ]
+    for li in 0u64..locs.len() {
+        let (label, dir_path) = locs[li]
+        let parent_nid = match t.find_node(dir_path) {
+            .Some(n) => n
+            .None => continue
+        }
+        let start = t.kid_start(parent_nid)
+        let end = t.kid_end(parent_nid)
+        for k in start..end {
+            let child = t.children[k].to_u64()
+            if t.is_deleted(child) { continue }
+            let bytes = t.alloc[child]
+            if bytes < min_bytes { continue }
+            let nm = t.name(child)
+            if nm.starts_with(".") || is_uuid_like(nm) { continue }
+            let norm = normalize_app_token(nm)
+            if is_skip_orphan_name(norm) { continue }
+            if matches_installed_app(norm, installed_tokens) { continue }
+            let p = t.path(child)
+            out.push(OrphanItem {
+                node: child
+                path: p
+                name: nm.clone()
+                location: label.clone()
+                bytes
+                reason: "No matching installed app in $label"
+            })
+        }
+    }
+    out.sort_by { a, b =>
+        if a.bytes > b.bytes { .Less } else if a.bytes < b.bytes { .Greater } else { .Equal }
+    }
+    if out.len() > 40u64 {
+        out.truncate(40u64)
+    }
+    out
+}
+
+/// Find any residue in the in-memory Tree matching a specific app dropped into ~/.Trash (Sentinel).
+pub fn find_residue_for_app(t: Tree, home: str, app_path: str) -> Vec<OrphanItem> {
+    let out: Vec<OrphanItem> = []
+    if t.is_empty() { return out }
+    let leaf = last_component(app_path)
+    let tok = normalize_app_token(leaf)
+    if tok.len() < 3u64 { return out }
+    let h = normalize_simple(home)
+    let locs = [
+        ("Application Support", "$h/Library/Application Support"),
+        ("Caches", "$h/Library/Caches"),
+        ("Containers", "$h/Library/Containers"),
+        ("Group Containers", "$h/Library/Group Containers"),
+        ("HTTPStorages", "$h/Library/HTTPStorages"),
+        ("Saved State", "$h/Library/Saved Application State"),
+        ("Logs", "$h/Library/Logs"),
+        ("WebKit", "$h/Library/WebKit"),
+    ]
+    for li in 0u64..locs.len() {
+        let (label, dir_path) = locs[li]
+        let parent_nid = match t.find_node(dir_path) {
+            .Some(n) => n
+            .None => continue
+        }
+        let start = t.kid_start(parent_nid)
+        let end = t.kid_end(parent_nid)
+        for k in start..end {
+            let child = t.children[k].to_u64()
+            if t.is_deleted(child) { continue }
+            let nm = t.name(child)
+            let norm = normalize_app_token(nm)
+            if norm.contains(tok) && !norm.starts_with("comapple") {
+                out.push(OrphanItem {
+                    node: child
+                    path: t.path(child)
+                    name: nm.clone()
+                    location: label.clone()
+                    bytes: t.alloc[child]
+                    reason: "Leftover for trashed $leaf"
+                })
+            }
+        }
+    }
+    out.sort_by { a, b =>
+        if a.bytes > b.bytes { .Less } else if a.bytes < b.bytes { .Greater } else { .Equal }
+    }
+    out
+}

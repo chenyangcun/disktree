@@ -1,0 +1,160 @@
+namespace engine
+
+pub const MAX_UNDO_RECORDS: u64 = 20u64
+
+pub struct UndoEntry {
+    pub ts_s: i64
+    pub bytes: u64
+    pub label: str
+    pub original_path: str
+    pub trash_path: str
+}
+
+fn undo_path(home: str) -> str {
+    "$home/Library/Application Support/disktree/undo_history.tsv"
+}
+
+fn sanitize_tsv(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..b.len() {
+        let ch = b[i]
+        if ch == '\t' || ch == '\n' || ch == '\r' {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(ch)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Load persisted Undo History and automatically prune records no longer present in ~/.Trash.
+pub fn load_undo_history(home: str) -> Vec<UndoEntry> needs { MacFsSys, std.sys.Fs } {
+    let out: Vec<UndoEntry> = []
+    let p = undo_path(home)
+    let text = try { std.sys.Fs.read_text(p)? } catch { _ => return out }
+    let lines = text.split("\n")
+    let pruned = false
+    for i in 0u64..lines.len() {
+        let ln = lines[i].trim()
+        if ln.is_empty() { continue }
+        let parts = ln.split("\t")
+        if parts.len() < 5u64 { continue }
+        let ts_s = parse_i64_dec(parts[0u64])
+        let bytes = parse_u64_dec(parts[1u64])
+        let label = parts[2u64].clone()
+        let orig = parts[3u64].clone()
+        let trash = parts[4u64].clone()
+        if orig.is_empty() || trash.is_empty() { continue }
+        if !path_exists_mac(trash) {
+            pruned = true
+            continue
+        }
+        out.push(UndoEntry { ts_s, bytes, label, original_path: orig, trash_path: trash })
+    }
+    if out.len() > MAX_UNDO_RECORDS {
+        out.truncate(MAX_UNDO_RECORDS)
+        pruned = true
+    }
+    if pruned {
+        save_undo_history(home, out.view_of())
+    }
+    out
+}
+
+pub fn save_undo_history(home: str, entries: [UndoEntry]) needs { std.sys.Fs } {
+    let dir = "$home/Library/Application Support/disktree"
+    let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => return () }
+    let buf = std.bytes.Bytes.new()
+    let cap = std.num.min(entries.len(), MAX_UNDO_RECORDS)
+    for i in 0u64..cap {
+        let e = entries[i]
+        buf.push_str("${e.ts_s}\t${e.bytes}\t${sanitize_tsv(e.label)}\t${sanitize_tsv(e.original_path)}\t${sanitize_tsv(e.trash_path)}\n")
+    }
+    let _ = try { std.sys.write_text(undo_path(home), buf.to_str() ?? "")? } catch { _ => () }
+}
+
+/// Prepend a new Trash action to Undo History and persist (keeps latest MAX_UNDO_RECORDS).
+pub fn record_undo_entry(
+    mut entries: Vec<UndoEntry>,
+    home: str,
+    ts_s: i64,
+    bytes: u64,
+    label: str,
+    original_path: str,
+    trash_path: str,
+) needs { std.sys.Fs } {
+    let fresh: Vec<UndoEntry> = [UndoEntry {
+        ts_s
+        bytes
+        label: label.clone()
+        original_path: original_path.clone()
+        trash_path: trash_path.clone()
+    }]
+    let keep = std.num.min(entries.len(), MAX_UNDO_RECORDS - 1u64)
+    for i in 0u64..keep {
+        let e = entries[i]
+        fresh.push(UndoEntry {
+            ts_s: e.ts_s
+            bytes: e.bytes
+            label: e.label.clone()
+            original_path: e.original_path.clone()
+            trash_path: e.trash_path.clone()
+        })
+    }
+    entries = fresh
+    save_undo_history(home, entries.view_of())
+}
+
+/// Restore one item from ~/.Trash back to its exact original path using NSFileManager (no shell).
+pub fn restore_undo_entry(
+    mut entries: Vec<UndoEntry>,
+    home: str,
+    index: u64,
+) -> Result<str, str> needs { MacFsSys, std.sys.Fs } {
+    if index >= entries.len() {
+        return .Err("Invalid undo entry")
+    }
+    let e = entries[index]
+    let orig = e.original_path.clone()
+    let trash = e.trash_path.clone()
+    let lbl = e.label.clone()
+    if !path_exists_mac(trash) {
+        let _ = try { let _ = entries.remove(index)?; true } catch { std.NotFound { .. } => false }
+        save_undo_history(home, entries.view_of())
+        return .Err("$lbl is no longer in Trash")
+    }
+    if path_exists_mac(orig) {
+        return .Err("$lbl already exists at original location")
+    }
+    if !move_item_safe_mac(trash, orig) {
+        return .Err("Could not restore $lbl")
+    }
+    let _ = try { let _ = entries.remove(index)?; true } catch { std.NotFound { .. } => false }
+    save_undo_history(home, entries.view_of())
+    .Ok(orig)
+}
+
+/// Prune records whose trashed item was already emptied from ~/.Trash.
+pub fn prune_stale_undo_entries(mut entries: Vec<UndoEntry>, home: str) needs { MacFsSys, std.sys.Fs } {
+    let kept: Vec<UndoEntry> = []
+    let changed = false
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        if path_exists_mac(e.trash_path) {
+            kept.push(UndoEntry {
+                ts_s: e.ts_s
+                bytes: e.bytes
+                label: e.label.clone()
+                original_path: e.original_path.clone()
+                trash_path: e.trash_path.clone()
+            })
+        } else {
+            changed = true
+        }
+    }
+    if changed {
+        entries = kept
+        save_undo_history(home, entries.view_of())
+    }
+}

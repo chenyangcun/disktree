@@ -1,0 +1,476 @@
+namespace engine
+
+pub const NO_PARENT: u32 = 4294967295u32
+pub const FLAG_IS_DIR: u8 = 1u8
+pub const FLAG_DATALESS: u8 = 2u8
+pub const FLAG_MOUNTPOINT: u8 = 4u8
+pub const FLAG_INVALID_UTF8: u8 = 8u8
+pub const FLAG_DELETED: u8 = 16u8
+
+@derive(Copy, Eq)
+pub struct HardlinkRef {
+    pub dev: u32
+    pub file_id: u64
+    pub node: u32
+}
+
+/// Flat SoA-style directory tree built directly during parallel scan.
+/// Node 0 is always the scan root. Children are sorted largest allocated bytes first.
+pub struct Tree {
+    pub parents: Vec<u32>
+    pub alloc: Vec<u64>
+    pub logical: Vec<u64>
+    pub n_files: Vec<u32>
+    pub flags: Vec<u8>
+    pub complete: Vec<bool>
+    /// Node i's children are children[child_off[i]..child_off[i + 1]]
+    pub child_off: Vec<u32>
+    pub children: Vec<u32>
+    /// Node i's raw name bytes are name_blob[name_off[i]..name_off[i + 1]]
+    pub name_off: Vec<u32>
+    pub name_blob: Vec<u8>
+    pub errors: u64
+    pub entry_errors: u64
+    pub skipped_cloud_dirs: u64
+    pub skipped_mount_points: u64
+    pub non_utf8_names: u64
+    pub cancelled: bool
+    pub scan_ns: u64
+}
+
+pub fn empty_tree(root: str) -> Tree {
+    let name_off: Vec<u32> = [0u32, root.len().to_u32()]
+    let name_blob: Vec<u8> = std.bytes.of_str(root)
+    Tree {
+        parents: [NO_PARENT]
+        alloc: [0u64]
+        logical: [0u64]
+        n_files: [0u32]
+        flags: [FLAG_IS_DIR]
+        complete: [true]
+        child_off: [0u32, 0u32]
+        children: []
+        name_off
+        name_blob
+        errors: 0u64
+        entry_errors: 0u64
+        skipped_cloud_dirs: 0u64
+        skipped_mount_points: 0u64
+        non_utf8_names: 0u64
+        cancelled: false
+        scan_ns: 0u64
+    }
+}
+
+pub fn Tree.len(t: Tree) -> u64 {
+    t.parents.len()
+}
+
+pub fn Tree.is_empty(t: Tree) -> bool {
+    t.parents.len() == 0u64
+}
+
+pub fn Tree.is_dir(t: Tree, i: u64) -> bool {
+    (t.flags[i] & FLAG_IS_DIR) != 0u8
+}
+
+pub fn Tree.is_invalid_utf8(t: Tree, i: u64) -> bool {
+    (t.flags[i] & FLAG_INVALID_UTF8) != 0u8
+}
+
+pub fn Tree.is_deleted(t: Tree, i: u64) -> bool {
+    (t.flags[i] & FLAG_DELETED) != 0u8
+}
+
+pub fn Tree.kid_start(t: Tree, i: u64) -> u64 {
+    t.child_off[i].to_u64()
+}
+
+pub fn Tree.kid_end(t: Tree, i: u64) -> u64 {
+    t.child_off[i + 1u64].to_u64()
+}
+
+pub fn Tree.kid_count(t: Tree, i: u64) -> u64 {
+    t.child_off[i + 1u64].to_u64() - t.child_off[i].to_u64()
+}
+
+pub fn Tree.kid_at(t: Tree, i: u64, k: u64) -> u64 {
+    t.children[t.child_off[i].to_u64() + k].to_u64()
+}
+
+pub fn Tree.name_bytes_range(t: Tree, i: u64) -> (u64, u64) {
+    (t.name_off[i].to_u64(), t.name_off[i + 1u64].to_u64())
+}
+
+/// Safe UTF-8 display name (replaces invalid bytes with '?' so totals never drop non-UTF-8 files).
+pub fn lossy_utf8(bytes: [u8]) -> str {
+    let valid = try { std.text.from_utf8_slice(bytes)? } catch { std.Malformed { .. } => "" }
+    if valid.len() > 0u64 || bytes.len() == 0u64 {
+        return valid
+    }
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if b < 128u8 {
+            out.push_byte(b)
+        } else {
+            out.push_byte('?')
+        }
+    }
+    out.to_str() ?? "?"
+}
+
+pub fn Tree.name(t: Tree, i: u64) -> str {
+    let a = t.name_off[i].to_u64()
+    let b = t.name_off[i + 1u64].to_u64()
+    lossy_utf8(t.name_blob.view_of()[a..b])
+}
+
+pub fn Tree.name_eq(t: Tree, i: u64, target: str) -> bool {
+    let a = t.name_off[i].to_u64()
+    let b = t.name_off[i + 1u64].to_u64()
+    let tbytes: [u8] = target
+    if (b - a) != tbytes.len() {
+        return false
+    }
+    for k in 0u64..tbytes.len() {
+        if t.name_blob[a + k] != tbytes[k] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn Tree.path(t: Tree, node: u64) -> str {
+    let parts: Vec<u64> = []
+    let cur: u64 = node
+    while cur != 0u64 && cur != NO_PARENT.to_u64() {
+        parts.push(cur)
+        cur = t.parents[cur].to_u64()
+    }
+    let out = std.bytes.Bytes.new()
+    let root = t.name(0u64)
+    if root.len() > 1u64 && root.ends_with("/") {
+        out.push_str(root[0u64..(root.len() - 1u64)])
+    } else {
+        out.push_str(root)
+    }
+    let n = parts.len()
+    for step in 0u64..n {
+        let idx = parts[n - 1u64 - step]
+        if out.len() > 0u64 && out.view_of()[out.len() - 1u64] != '/' {
+            out.push_byte('/')
+        }
+        let a = t.name_off[idx].to_u64()
+        let b = t.name_off[idx + 1u64].to_u64()
+        out.push_bytes(t.name_blob.view_of()[a..b])
+    }
+    lossy_utf8(out.view_of())
+}
+
+pub fn Tree.display_path(t: Tree, node: u64) -> str {
+    let p = t.path(node)
+    let prefix = "/System/Volumes/Data"
+    if p.starts_with(prefix) {
+        let rest = p[prefix.len()..p.len()].clone()
+        if rest.is_empty() { "/" } else { rest }
+    } else {
+        p.clone()
+    }
+}
+
+pub fn Tree.ancestry(t: Tree, node: u64) -> Vec<u64> {
+    let rev: Vec<u64> = []
+    let cur: u64 = node
+    while cur != NO_PARENT.to_u64() {
+        rev.push(cur)
+        if cur == 0u64 {
+            break
+        }
+        cur = t.parents[cur].to_u64()
+    }
+    let out: Vec<u64> = Vec.with_capacity<u64>(rev.len())
+    let n = rev.len()
+    for k in 0u64..n {
+        out.push(rev[n - 1u64 - k])
+    }
+    out
+}
+
+pub fn Tree.find_node(t: Tree, path: str) -> Option<u64> {
+    let root = t.path(0u64)
+    let target = path.clone()
+    if root == "/System/Volumes/Data" && !target.starts_with("/System/Volumes/Data/") && target != "/System/Volumes/Data" {
+        let full = "/System/Volumes/Data$target"
+        target = full
+    }
+    if target == root {
+        return .Some(0u64)
+    }
+    let prefix = if root == "/" { "/" } else { "$root/" }
+    if !target.starts_with(prefix) {
+        return .None
+    }
+    let rest = target[prefix.len()..target.len()].clone()
+    let segs = rest.split("/")
+    let cur: u64 = 0u64
+    for i in 0u64..segs.len() {
+        let seg = segs[i].clone()
+        if seg.is_empty() {
+            continue
+        }
+        let start = t.kid_start(cur)
+        let end = t.kid_end(cur)
+        let found: Option<u64> = .None
+        for k in start..end {
+            let child = t.children[k].to_u64()
+            if !t.is_deleted(child) && t.name_eq(child, seg) {
+                found = .Some(child)
+                break
+            }
+        }
+        match found {
+            .Some(next) => cur = next
+            .None => return .None
+        }
+    }
+    .Some(cur)
+}
+
+/// Mechanism 1: O(depth) instant tombstone deduction for a deleted file or folder.
+/// Zero full-tree reallocation; keeps Treemap, Rings, List, and totals immediately accurate.
+pub fn Tree.mark_deleted_path(mut t: Tree, path: str) -> bool {
+    let found = t.find_node(path)
+    let nid = match found {
+        .Some(id) => id
+        .None => return false
+    }
+    if nid == 0u64 || t.is_deleted(nid) {
+        return false
+    }
+    let d_alloc = t.alloc[nid]
+    let d_logical = t.logical[nid]
+    let d_files: u32 = if t.is_dir(nid) { t.n_files[nid] } else { 1u32 }
+
+    t.flags[nid] = t.flags[nid] | FLAG_DELETED
+    t.alloc[nid] = 0u64
+    t.logical[nid] = 0u64
+    t.n_files[nid] = 0u32
+
+    let parent_nid = t.parents[nid].to_u64()
+    let cur = t.parents[nid]
+    while cur != NO_PARENT {
+        let ci = cur.to_u64()
+        t.alloc[ci] = if t.alloc[ci] > d_alloc { t.alloc[ci] - d_alloc } else { 0u64 }
+        t.logical[ci] = if t.logical[ci] > d_logical { t.logical[ci] - d_logical } else { 0u64 }
+        t.n_files[ci] = if t.n_files[ci] > d_files { t.n_files[ci] - d_files } else { 0u32 }
+        if ci == 0u64 {
+            break
+        }
+        cur = t.parents[ci]
+    }
+    if parent_nid < t.len() {
+        let ks = t.kid_start(parent_nid)
+        let ke = t.kid_end(parent_nid)
+        if ke > ks {
+            let slice = t.children.items.slice_mut(ks, ke)
+            sort_children_desc(mut slice, t.alloc.view_of())
+        }
+    }
+    true
+}
+
+/// Mechanism 2: Append-merge a freshly scanned subtree `sub` in place of `target_path`.
+/// Tombstones the old subtree root, swaps the parent's child slot to the new root,
+/// propagates exact byte/file deltas up the ancestor chain, and re-sorts the parent's children.
+pub fn Tree.replace_subtree_from(mut t: Tree, target_path: str, sub: Tree) -> bool {
+    let found = t.find_node(target_path)
+    let old_nid = match found {
+        .Some(id) => id
+        .None => return false
+    }
+    if old_nid == 0u64 || sub.len() == 0u64 {
+        return false
+    }
+    let parent_nid = t.parents[old_nid].to_u64()
+    if parent_nid >= t.len() {
+        return false
+    }
+
+    let old_alloc = t.alloc[old_nid]
+    let old_logical = t.logical[old_nid]
+    let old_files: u32 = if t.is_dir(old_nid) { t.n_files[old_nid] } else { 1u32 }
+
+    let new_alloc = sub.alloc[0u64]
+    let new_logical = sub.logical[0u64]
+    let new_files: u32 = if sub.is_dir(0u64) { sub.n_files[0u64] } else { 1u32 }
+
+    let old_len = t.len()
+    let sub_len = sub.len()
+    let node_base = old_len.to_u32()
+    let child_base = t.children.len().to_u32()
+    let blob_base = t.name_blob.len().to_u32()
+
+    // Preserve old node's basename bytes (sub node 0 holds its full scan root path).
+    let old_name_s = t.name_off[old_nid].to_u64()
+    let old_name_e = t.name_off[old_nid + 1u64].to_u64()
+    let root_basename_len = old_name_e - old_name_s
+    let root_basename: Vec<u8> = Vec.with_capacity<u8>(root_basename_len)
+    std.Vec.push_bytes(mut root_basename, t.name_blob.view_of()[old_name_s..old_name_e])
+
+    let sub_root_name_len = (sub.name_off[1u64] - sub.name_off[0u64]).to_u64()
+    let sub_rest_names = sub.name_blob.view_of()[sub_root_name_len..sub.name_blob.len()]
+
+    t.parents.reserve(sub_len)
+    t.alloc.reserve(sub_len)
+    t.logical.reserve(sub_len)
+    t.n_files.reserve(sub_len)
+    t.flags.reserve(sub_len)
+    t.complete.reserve(sub_len)
+    t.child_off.reserve(sub_len)
+    t.name_off.reserve(sub_len)
+    t.children.reserve(sub.children.len())
+
+    for i in 0u64..sub_len {
+        let p = if i == 0u64 { parent_nid.to_u32() } else { node_base + sub.parents[i] }
+        t.parents.push(p)
+        t.alloc.push(sub.alloc[i])
+        t.logical.push(sub.logical[i])
+        t.n_files.push(sub.n_files[i])
+        t.flags.push(sub.flags[i])
+        t.complete.push(sub.complete[i])
+    }
+
+    // Overwrite sentinel at old_len and extend child_off
+    t.child_off[old_len] = child_base + sub.child_off[0u64]
+    for i in 1u64..=sub_len {
+        t.child_off.push(child_base + sub.child_off[i])
+    }
+    for k in 0u64..sub.children.len() {
+        t.children.push(node_base + sub.children[k])
+    }
+
+    // Overwrite sentinel at old_len and extend name_off / name_blob
+    t.name_off[old_len] = blob_base
+    let off_acc = blob_base + root_basename_len.to_u32()
+    t.name_off.push(off_acc)
+    for i in 1u64..sub_len {
+        let nlen = sub.name_off[i + 1u64] - sub.name_off[i]
+        off_acc = off_acc + nlen
+        t.name_off.push(off_acc)
+    }
+    std.Vec.push_bytes(mut t.name_blob, root_basename.view_of())
+    if sub_rest_names.len() > 0u64 {
+        std.Vec.push_bytes(mut t.name_blob, sub_rest_names)
+    }
+
+    // Tombstone old root and swap parent's child entry to the appended root
+    t.flags[old_nid] = t.flags[old_nid] | FLAG_DELETED
+    t.alloc[old_nid] = 0u64
+    t.logical[old_nid] = 0u64
+    t.n_files[old_nid] = 0u32
+
+    let pks = t.kid_start(parent_nid)
+    let pke = t.kid_end(parent_nid)
+    for k in pks..pke {
+        if t.children[k].to_u64() == old_nid {
+            t.children[k] = node_base
+            break
+        }
+    }
+
+    // Propagate exact signed deltas up the ancestor chain
+    let cur = t.parents[old_nid]
+    while cur != NO_PARENT {
+        let ci = cur.to_u64()
+        t.alloc[ci] = if new_alloc >= old_alloc {
+            t.alloc[ci] + (new_alloc - old_alloc)
+        } else {
+            let d = old_alloc - new_alloc
+            if t.alloc[ci] > d { t.alloc[ci] - d } else { 0u64 }
+        }
+        t.logical[ci] = if new_logical >= old_logical {
+            t.logical[ci] + (new_logical - old_logical)
+        } else {
+            let d = old_logical - new_logical
+            if t.logical[ci] > d { t.logical[ci] - d } else { 0u64 }
+        }
+        t.n_files[ci] = if new_files >= old_files {
+            t.n_files[ci] + (new_files - old_files)
+        } else {
+            let d = old_files - new_files
+            if t.n_files[ci] > d { t.n_files[ci] - d } else { 0u32 }
+        }
+        if ci == 0u64 {
+            break
+        }
+        cur = t.parents[ci]
+    }
+
+    // Re-sort parent's sibling slice largest-first
+    if pke > pks {
+        let slice = t.children.items.slice_mut(pks, pke)
+        sort_children_desc(mut slice, t.alloc.view_of())
+    }
+    true
+}
+
+/// Format byte count in decimal units (GB/MB/KB/B), matching Finder/BlitzTree.
+pub fn format_bytes(bytes: u64) -> str {
+    let f = bytes.to_f64()
+    if bytes >= 1000000000000u64 {
+        let v = (f / 1000000000000.0 * 100.0).to_u64()
+        "${v / 100u64}.${(v % 100u64) / 10u64}${v % 10u64} TB"
+    } else if bytes >= 1000000000u64 {
+        let v = (f / 1000000000.0 * 100.0).to_u64()
+        "${v / 100u64}.${(v % 100u64) / 10u64}${v % 10u64} GB"
+    } else if bytes >= 1000000u64 {
+        let v = (f / 1000000.0 * 10.0).to_u64()
+        "${v / 10u64}.${v % 10u64} MB"
+    } else if bytes >= 1000u64 {
+        "${bytes / 1000u64} KB"
+    } else {
+        "$bytes B"
+    }
+}
+
+/// Format integer with thousands commas.
+pub fn format_count(n: u64) -> str {
+    let s = "$n"
+    if s.len() <= 3u64 {
+        return s
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len() + s.len() / 3u64)
+    let len = s.len()
+    let b: [u8] = s
+    for i in 0u64..len {
+        if i > 0u64 && ((len - i) % 3u64) == 0u64 {
+            out.push_byte(',')
+        }
+        out.push_byte(b[i])
+    }
+    out.to_str() ?? s
+}
+
+/// Compare two nodes by their full path bytes lexicographically (used for deterministic hardlink attribution).
+pub fn compare_path_bytes(t: Tree, a: u64, b: u64) -> std.Ordering {
+    let pa = t.path(a)
+    let pb = t.path(b)
+    let ba: [u8] = pa
+    let bb: [u8] = pb
+    let n = std.num.min(ba.len(), bb.len())
+    for i in 0u64..n {
+        if ba[i] < bb[i] {
+            return .Less
+        } else if ba[i] > bb[i] {
+            return .Greater
+        }
+    }
+    if ba.len() < bb.len() {
+        .Less
+    } else if ba.len() > bb.len() {
+        .Greater
+    } else {
+        .Equal
+    }
+}

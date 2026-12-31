@@ -1,0 +1,28 @@
+namespace disktree
+
+test "treemap and rings render valid buffers and hit-test" {
+    provide { std.sys.Host, std.tasks.PoolTasks, engine.MacFsSys } {
+        let td = std.r#test.TempDir.with_prefix("dt-render-")?
+        defer { let _ = try { std.r#test.TempDir.close(move td)? } catch { std.sys.IoError { .. } => () } }
+        let root = td.path().clone()
+        std.sys.Fs.make_dir_all("$root/src")?
+        std.sys.write_text("$root/src/main.blood", "pub fn main() {}")?
+        std.sys.write_text("$root/video.mp4", "0123456789abcdef0123456789abcdef")?
+
+        let prog = engine.new_progress()
+        let tree = engine.scan_root(root, prog, 2u64)
+
+        let tm = render_treemap(tree, 0u64, 320.0, 240.0, 1.0, false, 0u64)
+        assert tm.rgba.len() == 320u64 * 240u64 * 4u64
+        assert tm.leaves.len() >= 2u64
+        assert treemap_hit(tm, 160.0, 120.0).is_some()
+
+        let rg = render_rings(tree, 0u64, 240.0, 240.0, 1.0, false, 0u64)
+        assert rg.rgba.len() == 240u64 * 240u64 * 4u64
+        assert rg.arcs.len() >= 2u64
+        match rings_hit(rg, 120.0, 120.0) {
+            .Some(.Center) => ()
+            _ => assert false
+        }
+    }
+}

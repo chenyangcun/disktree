@@ -1,0 +1,5 @@
+namespace agent
+
+pub fn agent_version() -> str {
+    "0.1.0"
+}

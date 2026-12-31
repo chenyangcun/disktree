@@ -1,0 +1,664 @@
+namespace engine
+
+pub const DEFAULT_MIN_CLEANUP_BYTES: u64 = 50000000u64
+pub const RECENT_WINDOW_SEC: i64 = 172800i64 // 2 days
+
+@derive(Copy, Eq, Show)
+pub enum CleanupKind {
+    NodeModules
+    PythonEnvironment
+    RustBuild
+    NextBuild
+    SwiftBuild
+    FrontendBuildCache
+    PythonCache
+    XcodeDerivedData
+    XcodeArchives
+    DeviceSupport
+    AppCaches
+    ToolCaches
+    EditorCache
+    PackageStore
+    MavenRepo
+    BunCache
+    CargoCache
+    Cocoapods
+    CustomRule
+}
+
+pub fn CleanupKind.id(k: CleanupKind) -> str {
+    match k {
+        .NodeModules => "node_modules"
+        .PythonEnvironment => "python_environment"
+        .RustBuild => "rust_build"
+        .NextBuild => "next_build"
+        .SwiftBuild => "swift_build"
+        .FrontendBuildCache => "frontend_build_cache"
+        .PythonCache => "python_cache"
+        .XcodeDerivedData => "xcode_derived_data"
+        .XcodeArchives => "xcode_archives"
+        .DeviceSupport => "device_support"
+        .AppCaches => "app_caches"
+        .ToolCaches => "tool_caches"
+        .EditorCache => "editor_cache"
+        .PackageStore => "package_store"
+        .MavenRepo => "maven_repo"
+        .BunCache => "bun_cache"
+        .CargoCache => "cargo_cache"
+        .Cocoapods => "cocoapods"
+        .CustomRule => "custom_rule"
+    }
+}
+
+pub fn CleanupKind.description(k: CleanupKind) -> str {
+    match k {
+        .NodeModules => "npm/pnpm/yarn 依赖包，可重新安装"
+        .PythonEnvironment => "Python 虚拟环境，可重新创建"
+        .RustBuild => "Rust 编译产物 target"
+        .NextBuild => "Next.js 构建产物"
+        .SwiftBuild => "SwiftPM .build 编译产物"
+        .FrontendBuildCache => "前端打包/框架缓存"
+        .PythonCache => "Python 字节码与工具缓存"
+        .XcodeDerivedData => "Xcode DerivedData 构建缓存"
+        .XcodeArchives => "Xcode 归档、模拟器与镜像"
+        .DeviceSupport => "设备调试符号，需要时可重下载"
+        .AppCaches => "应用缓存，可自动重建"
+        .ToolCaches => "开发工具缓存，可重建或重下载"
+        .EditorCache => "VS Code / Cursor 缓存（保留 User 配置）"
+        .PackageStore => "包管理器缓存仓库，可重下载"
+        .MavenRepo => "Maven 本地仓库（~/.m2/repository）"
+        .BunCache => "Bun 包缓存，可重下载"
+        .CargoCache => "Cargo 依赖下载缓存"
+        .Cocoapods => "CocoaPods 已安装依赖"
+        .CustomRule => "命中自定义清理规则"
+    }
+}
+
+pub struct CleanupCandidate {
+    pub node: u64
+    pub path: str
+    pub display: str
+    pub kind: CleanupKind
+    pub reason: str
+    pub bytes: u64
+    pub complete: bool
+    pub blocked_reason: Option<str>
+    pub recently_used: bool
+}
+
+fn dir_contains_name(t: Tree, dir: u64, name: str) -> bool {
+    if dir == NO_PARENT.to_u64() {
+        return false
+    }
+    let start = t.kid_start(dir)
+    let end = t.kid_end(dir)
+    for k in start..end {
+        if t.name_eq(t.children[k].to_u64(), name) {
+            return true
+        }
+    }
+    false
+}
+
+fn classify_dir(t: Tree, i: u64, extra_dir_names: [str]) -> Option<CleanupKind> {
+    let name = t.name(i)
+    let parent = t.parents[i].to_u64()
+    let parent_name = if parent != NO_PARENT.to_u64() { t.name(parent) } else { "" }
+
+    match name {
+        "node_modules" => return .Some(.NodeModules)
+        ".venv" => return .Some(.PythonEnvironment)
+        "venv" => {
+            if dir_contains_name(t, i, "pyvenv.cfg") {
+                return .Some(.PythonEnvironment)
+            }
+        }
+        "target" => {
+            if dir_contains_name(t, parent, "Cargo.toml") {
+                return .Some(.RustBuild)
+            }
+        }
+        ".next" => {
+            if dir_contains_name(t, parent, "package.json") {
+                return .Some(.NextBuild)
+            }
+        }
+        ".build" => {
+            if dir_contains_name(t, parent, "Package.swift") {
+                return .Some(.SwiftBuild)
+            }
+        }
+        ".turbo" | ".nuxt" | ".svelte-kit" | ".parcel-cache" | ".expo" => {
+            return .Some(.FrontendBuildCache)
+        }
+        "__pycache__" | ".pytest_cache" | ".mypy_cache" | ".ruff_cache" => {
+            return .Some(.PythonCache)
+        }
+        "Pods" => {
+            if dir_contains_name(t, parent, "Podfile") {
+                return .Some(.Cocoapods)
+            }
+        }
+        "DerivedData" => {
+            if parent_name == "Xcode" {
+                return .Some(.XcodeDerivedData)
+            }
+        }
+        "Archives" | "DocumentationCache" => {
+            if parent_name == "Xcode" {
+                return .Some(.XcodeArchives)
+            }
+        }
+        "DeveloperDiskImages" => {
+            if parent_name == "Developer" {
+                return .Some(.XcodeArchives)
+            }
+        }
+        "Devices" => {
+            if parent_name == "CoreSimulator" {
+                return .Some(.XcodeArchives)
+            }
+        }
+        "iOS DeviceSupport" | "macOS DeviceSupport" | "watchOS DeviceSupport" | "tvOS DeviceSupport" => {
+            return .Some(.DeviceSupport)
+        }
+        "Caches" => {
+            if parent_name == "Library" || parent_name == "CoreSimulator" {
+                return .Some(.AppCaches)
+            }
+        }
+        ".cache" | ".npm" | ".gradle" | ".yarn-cache" => {
+            return .Some(.ToolCaches)
+        }
+        ".pub-cache" | ".swiftpm" => {
+            return .Some(.PackageStore)
+        }
+        "store" => {
+            if parent_name == "pnpm" {
+                return .Some(.PackageStore)
+            }
+        }
+        "mod" => {
+            if parent != NO_PARENT.to_u64() && parent_name == "pkg" {
+                let gp = t.parents[parent].to_u64()
+                if gp != NO_PARENT.to_u64() && t.name_eq(gp, "go") {
+                    return .Some(.PackageStore)
+                }
+            }
+        }
+        "repos" => {
+            if parent_name == ".cocoapods" {
+                return .Some(.PackageStore)
+            }
+        }
+        "git" => {
+            if parent_name == ".cargo" {
+                return .Some(.CargoCache)
+            }
+        }
+        "repository" => {
+            if parent_name == ".m2" {
+                return .Some(.MavenRepo)
+            }
+        }
+        "CachedExtensionVSIXs" | "CachedData" | "Code Cache" | "GPUCache" | "CachedProfilesData" => {
+            if parent_name == "Code" || parent_name == "Cursor" || parent_name == "Code - Insiders" {
+                return .Some(.EditorCache)
+            }
+        }
+        "cache" => {
+            if parent != NO_PARENT.to_u64() && parent_name == "install" {
+                let gp = t.parents[parent].to_u64()
+                if gp != NO_PARENT.to_u64() && t.name_eq(gp, ".bun") {
+                    return .Some(.BunCache)
+                }
+            } else if parent != NO_PARENT.to_u64() && parent_name == "registry" {
+                let gp = t.parents[parent].to_u64()
+                if gp != NO_PARENT.to_u64() && t.name_eq(gp, ".cargo") {
+                    return .Some(.CargoCache)
+                }
+            } else if parent_name == ".composer" {
+                return .Some(.PackageStore)
+            }
+        }
+        _ => ()
+    }
+    for k in 0u64..extra_dir_names.len() {
+        if name == extra_dir_names[k] {
+            return .Some(.CustomRule)
+        }
+    }
+    .None
+}
+
+pub fn is_rebuildable_name(name: str) -> bool {
+    match name {
+        "node_modules" | ".venv" | "venv" | "target" | ".next" | ".build"
+        | ".turbo" | ".nuxt" | ".svelte-kit" | "__pycache__" | ".pytest_cache"
+        | ".mypy_cache" | ".ruff_cache" | "DerivedData" | ".gradle"
+        | ".parcel-cache" | ".expo" | "Pods" => true
+        _ => false
+    }
+}
+
+pub fn last_component(path: str) -> str {
+    let b: [u8] = path
+    let n = b.len()
+    while n > 1u64 && b[n - 1u64] == '/' {
+        n -= 1u64
+    }
+    let cut = n
+    while cut > 0u64 && b[cut - 1u64] != '/' {
+        cut -= 1u64
+    }
+    path[cut..n].clone()
+}
+
+pub fn parent_dir(path: str) -> str {
+    let b: [u8] = path
+    let n = b.len()
+    while n > 1u64 && b[n - 1u64] == '/' {
+        n -= 1u64
+    }
+    let cut = n
+    while cut > 0u64 && b[cut - 1u64] != '/' {
+        cut -= 1u64
+    }
+    if cut <= 1u64 {
+        "/"
+    } else {
+        path[0u64..(cut - 1u64)].clone()
+    }
+}
+
+pub fn normalize_simple(path: str) -> str {
+    let p = if path.starts_with("/System/Volumes/Data/") {
+        path[20u64..path.len()].clone()
+    } else if path == "/System/Volumes/Data" {
+        "/"
+    } else {
+        path.clone()
+    }
+    let n = p.len()
+    let b: [u8] = p
+    while n > 1u64 && b[n - 1u64] == '/' {
+        n -= 1u64
+    }
+    if n < p.len() { p[0u64..n].clone() } else { p }
+}
+
+pub fn expand_home(path: str, home: str) -> str {
+    if path == "~" {
+        home.clone()
+    } else if path.starts_with("~/") {
+        let rest = path[1u64..path.len()].clone()
+        "$home$rest"
+    } else {
+        path.clone()
+    }
+}
+
+/// Hard safety guard enforced by disktree itself regardless of what any AI agent suggests.
+pub fn guard_path_reason(raw_path: str, home: str) -> Option<str> needs { MacFsSys } {
+    let p = normalize_simple(expand_home(raw_path, home))
+    if p.contains("/../") || p.ends_with("/..") {
+        return .Some("Path traversal rejected")
+    }
+    let h = normalize_simple(home)
+    let home_prefix = if h == "/" { "/" } else { "$h/" }
+    if h == "/" || !p.starts_with(home_prefix) {
+        return .Some("Outside your home folder")
+    }
+    let rel = p[home_prefix.len()..p.len()].clone()
+    let segs = rel.split("/")
+    let too_broad = [
+        "Library", "Library/Caches", "Library/Application Support", "Library/Containers",
+        "Library/Group Containers", "Library/Developer", "Library/Preferences",
+        ".config", ".cache", "Library/Developer/CoreSimulator",
+        "Library/Developer/CoreSimulator/Devices", ".local", ".local/share", "Downloads",
+    ]
+    for i in 0u64..too_broad.len() {
+        if rel == too_broad[i] {
+            return .Some("Too broad: other apps keep live data here")
+        }
+    }
+    if segs.len() < 2u64 && !rel.starts_with(".") {
+        return .Some("Too broad: top-level home folder")
+    }
+    let protected = [
+        "Documents", "Desktop", "Pictures", "Movies", "Music",
+        ".ssh", ".gnupg", ".Trash",
+        "Library/Mobile Documents", "Library/Mail", "Library/Messages",
+        "Library/Keychains", "Library/Photos", "Library/CloudStorage",
+    ]
+    let leaf = last_component(p)
+    for i in 0u64..protected.len() {
+        let dir = protected[i]
+        let full = "$home/$dir"
+        if p == full || p.starts_with("$full/") {
+            let is_trash = dir == ".Trash"
+            if is_trash || !is_rebuildable_name(leaf) {
+                return .Some("In ~/$dir, which disktree protects")
+            }
+        }
+    }
+    if path_exists_mac("$p/.git") {
+        return .Some("A git repository")
+    }
+    if p.contains("/Library/Containers/com.apple.")
+        || p.contains("/Library/Caches/com.apple.")
+        || p.contains("/Library/Group Containers/group.com.apple.")
+    {
+        return .Some("Managed by macOS")
+    }
+    .None
+}
+
+pub enum ManualTrashPolicy {
+    Allow
+    Confirm(str)
+    Deny(str)
+}
+
+/// Three-tier policy for explicit manual user right-click "Move to Trash".
+/// AI cleanup plans still strictly use `guard_path_reason` and never reach this.
+/// - Allow: normal user files/folders under ~/ and user temp dirs under /tmp, /private/tmp, /var/tmp, /private/var/tmp, /var/folders, /private/var/folders
+/// - Confirm: advanced/protected locations (e.g. /Applications, /opt, ~/.ssh, ~/.gnupg, ~/Library/Keychains) that require explicit second confirmation
+/// - Deny: critical OS roots, traversal, home itself, ~/.Trash, /private/var/tmp itself, etc.
+pub fn classify_manual_trash(raw_path: str, home: str) -> ManualTrashPolicy needs { MacFsSys } {
+    let p = normalize_simple(expand_home(raw_path, home))
+    if p.contains("/../") || p.ends_with("/..") {
+        return .Deny("Path traversal rejected")
+    }
+    let h = normalize_simple(home)
+    if p == "/" || p == h {
+        return .Deny("Cannot trash root or home folder")
+    }
+    let hard_roots = [
+        "/System", "/usr", "/bin", "/sbin", "/dev", "/etc",
+        "/private/etc", "/private/var/db", "/private/tmp", "/tmp",
+        "/private/var/tmp", "/var/tmp", "/private/var/folders", "/var/folders",
+        "/Users", "/Applications", "/Library",
+    ]
+    for i in 0u64..hard_roots.len() {
+        if p == hard_roots[i] {
+            return .Deny("Critical system folder")
+        }
+    }
+    let os_prefixes = ["/System/", "/usr/", "/bin/", "/sbin/", "/dev/", "/etc/", "/private/etc/", "/private/var/db/"]
+    for i in 0u64..os_prefixes.len() {
+        if p.starts_with(os_prefixes[i]) {
+            return .Deny("Protected macOS system path")
+        }
+    }
+    let in_home = h != "/" && p.starts_with("$h/")
+    if in_home {
+        let trash = "$h/.Trash"
+        if p == trash || p.starts_with("$trash/") {
+            return .Deny("Already inside ~/.Trash")
+        }
+        let sensitive = [".ssh", ".gnupg", "Library/Keychains"]
+        for i in 0u64..sensitive.len() {
+            let full = "$h/${sensitive[i]}"
+            if p == full || p.starts_with("$full/") {
+                return .Confirm("Sensitive folder (~/${sensitive[i]}) — confirm to move to Trash")
+            }
+        }
+        return .Allow
+    }
+    let in_tmp = p.starts_with("/private/tmp/")
+        || p.starts_with("/tmp/")
+        || p.starts_with("/private/var/tmp/")
+        || p.starts_with("/var/tmp/")
+        || p.starts_with("/private/var/folders/")
+        || p.starts_with("/var/folders/")
+    if in_tmp {
+        return .Allow
+    }
+    .Confirm("Advanced location outside your home/temp folders — confirm to move to Trash")
+}
+
+/// Backward-compatible wrapper returning a block reason unless the path is immediately allowed.
+pub fn guard_manual_trash_reason(raw_path: str, home: str) -> Option<str> needs { MacFsSys } {
+    match classify_manual_trash(raw_path, home) {
+        .Allow => .None
+        .Confirm(why) => .Some(why)
+        .Deny(why) => .Some(why)
+    }
+}
+
+/// Allowlist check for tool cleanup commands (no shell metacharacters, no arbitrary commands).
+pub fn guard_command_reason(command: str) -> Option<str> {
+    let c = command.trim()
+    if c.is_empty() {
+        return .Some("Empty command")
+    }
+    let allowed = [
+        "uv cache clean", "uv cache prune", "bun pm cache rm", "npm cache clean",
+        "pnpm store prune", "yarn cache clean", "brew cleanup", "brew autoremove",
+        "docker system prune", "docker image prune", "docker builder prune",
+        "docker container prune", "xcrun simctl delete unavailable",
+        "xcrun simctl runtime delete", "xcrun simctl erase",
+        "pip cache purge", "pip3 cache purge", "ollama rm ",
+        "go clean -cache", "go clean -modcache", "gem cleanup",
+        "pod cache clean", "conda clean", "mamba clean",
+    ]
+    let ok = false
+    for i in 0u64..allowed.len() {
+        let prefix = allowed[i]
+        let trimmed = prefix.trim()
+        if c == trimmed {
+            ok = true
+            break
+        }
+        if prefix.ends_with(" ") {
+            if c.starts_with(prefix) {
+                ok = true
+                break
+            }
+        } else if c.starts_with("$prefix ") {
+            ok = true
+            break
+        }
+    }
+    if !ok {
+        return .Some("Only tools' own cleanup commands are allowed")
+    }
+    let banned = [";", "|", "&", ">", "<", "`", "$", "\n", "*", "\\", "(", ")"]
+    for i in 0u64..banned.len() {
+        if c.contains(banned[i]) {
+            return .Some("Shell syntax rejected")
+        }
+    }
+    .None
+}
+
+/// Check if a rebuildable folder's owning project was touched within the last 2 days.
+pub fn is_recently_used(raw_path: str, now_sec: i64) -> bool needs { MacFsSys } {
+    let p = normalize_simple(raw_path)
+    let leaf = last_component(p)
+    if !is_rebuildable_name(leaf) {
+        return false
+    }
+    let cutoff = now_sec - RECENT_WINDOW_SEC
+    let project = parent_dir(p)
+    let m1 = file_mtime_sec_mac(p)
+    if m1 > cutoff { return true }
+    let m2 = file_mtime_sec_mac(project)
+    if m2 > cutoff { return true }
+    let m3 = file_mtime_sec_mac("$project/.git/index")
+    if m3 > cutoff { return true }
+    false
+}
+
+/// Discover reclaimable candidates sorted largest first (ties broken by path).
+/// Skips subtrees smaller than `min_bytes`, `.Trash`, and never descends into a match.
+pub fn find_cleanup_candidates(
+    t: Tree,
+    min_bytes: u64,
+    home: str,
+    extra_dir_names: [str],
+    now_sec: i64,
+) -> Vec<CleanupCandidate> needs { MacFsSys } {
+    let out: Vec<CleanupCandidate> = []
+    if t.is_empty() {
+        return out
+    }
+    let stack: Vec<u64> = [0u64]
+    while stack.len() > 0u64 {
+        let dir = stack.pop() ?? 0u64
+        let start = t.kid_start(dir)
+        let end = t.kid_end(dir)
+        for k in start..end {
+            let child = t.children[k].to_u64()
+            let bytes = t.alloc[child]
+            if bytes < min_bytes || !t.is_dir(child) || t.name_eq(child, ".Trash") {
+                continue
+            }
+            match classify_dir(t, child, extra_dir_names) {
+                .Some(kind) => {
+                    let path = t.path(child)
+                    let display = t.display_path(child)
+                    if home.len() > 0u64 && display.starts_with(home) {
+                        let tail = display[home.len()..display.len()]
+                        display = "~$tail"
+                    }
+                    let blocked = guard_path_reason(path, home)
+                    let recent = if blocked.is_none() { is_recently_used(path, now_sec) } else { false }
+                    out.push(CleanupCandidate {
+                        node: child
+                        path
+                        display
+                        kind
+                        reason: kind.description()
+                        bytes
+                        complete: t.complete[child]
+                        blocked_reason: blocked
+                        recently_used: recent
+                    })
+                }
+                .None => {
+                    stack.push(child)
+                }
+            }
+        }
+    }
+    out.sort_by { a, b =>
+        if a.bytes > b.bytes {
+            .Less
+        } else if a.bytes < b.bytes {
+            .Greater
+        } else {
+            let pa: [u8] = a.path
+            let pb: [u8] = b.path
+            let mn = std.num.min(pa.len(), pb.len())
+            for i in 0u64..mn {
+                if pa[i] < pb[i] { return .Less }
+                if pa[i] > pb[i] { return .Greater }
+            }
+            if pa.len() < pb.len() { .Less } else if pa.len() > pb.len() { .Greater } else { .Equal }
+        }
+    }
+    out
+}
+
+/// Move a path into ~/.Trash using NSFileManager (instant APFS rename, zero shell injection or Automation popups).
+/// Returns the exact destination path in Trash so step 2 deletes only what this run moved.
+pub fn move_to_trash(path: str, home: str, tag: str) -> Result<str, str> needs { MacFsSys, std.sys.Fs } {
+    if !path_exists_mac(path) {
+        return .Err("Already gone")
+    }
+    let trash_dir = "$home/.Trash"
+    if !(std.sys.Fs.exists(trash_dir) ?? false) {
+        let _ = try { std.sys.Fs.make_dir_all(trash_dir)? } catch { std.sys.IoError { .. } => () }
+    }
+    let base = last_component(path)
+    let dest = "$trash_dir/$base"
+    if path_exists_mac(dest) {
+        dest = "$trash_dir/${base}-${tag}"
+    }
+    if move_item_safe_mac(path, dest) {
+        .Ok(dest)
+    } else {
+        .Err("Failed to move to Trash")
+    }
+}
+
+/// Permanently delete trashed paths in parallel (up to 4 workers, optimal on APFS).
+/// Expands each directory's immediate children so even a single giant node_modules deletes across 4 cores.
+pub fn delete_trashed_parallel(paths: [str]) -> Vec<str> needs { MacFsSys, std.tasks.Tasks, std.sys.Fs } {
+    if paths.len() == 0u64 {
+        return []
+    }
+    let work: Vec<str> = []
+    let parents: Vec<str> = []
+    for i in 0u64..paths.len() {
+        let p = paths[i]
+        if !path_exists_mac(p) {
+            continue
+        }
+        if is_dir_mac(p) {
+            let listing = try { std.sys.Fs.list(p)? } catch { std.sys.IoError { .. } => [] }
+            if listing.len() > 0u64 {
+                for j in 0u64..listing.len() {
+                    let kid = listing[j].name.clone()
+                    if kid != "." && kid != ".." {
+                        work.push("$p/$kid")
+                    }
+                }
+                parents.push(p.clone())
+            } else {
+                work.push(p.clone())
+            }
+        } else {
+            work.push(p.clone())
+        }
+    }
+    let failed = std.sync.Mutex.new(Vec.new<str>())
+    if work.len() > 0u64 {
+        std.tasks.for_n_bounded(work.len(), 4u64) { i =>
+            let item = work[i]
+            if path_exists_mac(item) && !remove_recursive_mac(item) {
+                failed.with { mut v => v.push(item.clone()) }
+            }
+        }
+    }
+    for i in 0u64..parents.len() {
+        let dir = parents[i]
+        if path_exists_mac(dir) && !remove_recursive_mac(dir) {
+            failed.with { mut v => v.push(dir.clone()) }
+        }
+    }
+    std.sync.Mutex.into_inner(move failed)
+}
+
+/// Execute a vetted cleanup command (already validated by guard_command_reason).
+pub fn run_cleanup_command(command: str, path_env: str, home: str) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    let blocked = guard_command_reason(command)
+    if move blocked is .Some(why) {
+        return .Some(why)
+    }
+    let work_dir = "$home/Library/Application Support/disktree/tools"
+    if !(std.sys.Fs.exists(work_dir) ?? false) {
+        let _ = try { std.sys.Fs.make_dir_all(work_dir)? } catch { std.sys.IoError { .. } => () }
+    }
+    let pkg = "$work_dir/package.json"
+    if !(std.sys.Fs.exists(pkg) ?? false) {
+        let _ = try { std.sys.write_text(pkg, "{\"name\":\"disktree-cleanup\",\"private\":true}")? } catch { std.sys.IoError { .. } => () }
+    }
+    let cmd = std.sys.Command {
+        program: "/bin/zsh"
+        args: ["-c", command.clone()]
+        cwd: work_dir
+        env: .Some(["PATH=$path_env", "HOME=$home"])
+        stdout: .Null
+        stderr: .Capture
+        timeout_ns: 600000000000u64
+    }
+    let out = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.IoError { .. } => return .Some("Failed to run command")
+        std.sys.Nonzero { .. } => return .Some("Command exited with nonzero status")
+    }
+    let _ = out
+    .None
+}
