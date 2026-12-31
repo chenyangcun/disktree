@@ -63,6 +63,15 @@ static int is_noisy_path(const char *p) {
     if (strstr(p, "/.Trash/") != NULL) return 1;
     if (strstr(p, "/Library/Metadata/") != NULL) return 1;
     if (strstr(p, "/Library/Biome/") != NULL) return 1;
+    if (strstr(p, "/Library/Caches/CloudKit/") != NULL) return 1;
+    if (strstr(p, "/Library/Containers/") != NULL) return 1;
+    if (strstr(p, "/Library/Group Containers/") != NULL) return 1;
+    if (strstr(p, "/Library/Logs/") != NULL) return 1;
+    if (strstr(p, "/Application Support/LarkShell/") != NULL) return 1;
+    if (strstr(p, "/Application Support/Google/") != NULL) return 1;
+    if (strstr(p, "/Application Support/Slack/") != NULL) return 1;
+    if (strstr(p, "/Library/Saved Application State/") != NULL) return 1;
+    if (strstr(p, "/Library/HTTPStorages/") != NULL) return 1;
     return 0;
 }
 
@@ -154,7 +163,7 @@ int32_t dt_mac_watch_start(const char *home_path) {
             g_watch_dq = dispatch_queue_create("com.disktree.fsevents", DISPATCH_QUEUE_SERIAL);
         }
 
-        // Directory-level coalesced FSEvents on home (2.0s latency = very low CPU).
+        // Directory-level coalesced FSEvents on home (30.0s latency = very calm & low CPU).
         NSArray *dirPaths = @[home];
         g_dir_stream = FSEventStreamCreate(
             kCFAllocatorDefault,
@@ -162,7 +171,7 @@ int32_t dt_mac_watch_start(const char *home_path) {
             NULL,
             (__bridge CFArrayRef)dirPaths,
             kFSEventStreamEventIdSinceNow,
-            2.0,
+            30.0,
             kFSEventStreamCreateFlagNone
         );
         if (g_dir_stream) {

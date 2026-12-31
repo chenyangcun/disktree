@@ -2434,10 +2434,12 @@ pub fn main() -> u8 {
                                         engine.record_history_sample(mut state.history, state.home, tick_now_s, state.free_bytes, state.used_bytes)
                                         push_tray_update(state, tick_now_s)
                                     }
-                                    // FSEvents live incremental subtree watcher (replaces blind 30-min full scans!)
+                                    // FSEvents live incremental subtree watcher (calm 5-min global cooldown; silent update!)
                                     if !state.scanning && state.tree.is_some() {
                                         if engine.watch_poll_dir_mac() is .Some(wdir) {
-                                            if wdir != state.last_watch_path || (tick_now_s - state.last_watch_s) >= 20i64 {
+                                            let cooldown_ok = (tick_now_s - state.last_watch_s) >= 300i64
+                                            let same_recent = wdir == state.last_watch_path && (tick_now_s - state.last_watch_s) < 600i64
+                                            if cooldown_ok && !same_recent && !state.main_hidden {
                                                 let exists_in_tree = false
                                                 if state.tree is .Some(t) {
                                                     exists_in_tree = t.find_node(wdir).is_some()
@@ -2615,7 +2617,6 @@ if move t_opt is .Some(t) {
                                                                 state.free_bytes = engine.volume_free_bytes_mac(state.scan_root)
                                                                 state.used_bytes = engine.volume_used_bytes_mac(state.scan_root)
                                                                 state.map_dirty = true
-                                                                state.banner = "Refreshed ${engine.last_component(target_path)}"
                                                             }
                                                             state.tree = .Some(move t)
                                                         }
